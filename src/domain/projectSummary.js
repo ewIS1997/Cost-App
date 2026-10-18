@@ -1,7 +1,7 @@
 import { getRowDerivedValues } from './calculations.js'
 import { normalizeBoqCode } from './normalization.js'
 
-const isPopulated = (row) => Boolean(
+export const isPopulatedProjectRow = (row) => Boolean(
   normalizeBoqCode(row.boqCode)
   || String(row.resource ?? '').trim()
   || String(row.unit ?? '').trim()
@@ -9,7 +9,7 @@ const isPopulated = (row) => Boolean(
   || [row.cqbi, row.cr, row.rate, row.override, row.boqQty].some((value) => value !== null && value !== undefined),
 )
 
-export function summarizeProject(sheets = []) {
+export function summarizeProject(sheets = [], unassignedItems = []) {
   let total = 0
   let rowCount = 0
   let missingCostCount = 0
@@ -26,7 +26,7 @@ export function summarizeProject(sheets = []) {
     const groups = new Map()
 
     for (const row of sheet.data?.rows ?? []) {
-      if (!isPopulated(row)) continue
+      if (!isPopulatedProjectRow(row)) continue
       const values = getRowDerivedValues(row)
       const code = normalizeBoqCode(row.boqCode) || ''
       if (!groups.has(code)) groups.set(code, { code, rowCount: 0, total: 0, missingCostCount: 0, missingQuantityCount: 0, incompleteCount: 0 })
@@ -55,19 +55,40 @@ export function summarizeProject(sheets = []) {
     total += sheetTotal
     return { id: sheet.id, name: sheet.name, total: sheetTotal, rowCount: sheetRowCount, missingCostCount: sheetMissingCostCount, missingQuantityCount: sheetMissingQuantityCount, overriddenCount: sheetOverriddenCount, incompleteCount: sheetIncompleteCount, boqGroups }
   })
+  let unassignedTotal = 0, unassignedRowCount = 0, unassignedMissingCostCount = 0, unassignedMissingQuantityCount = 0, unassignedOverriddenCount = 0
+  const unassignedGroups = new Map()
+  for (const item of unassignedItems) {
+    if (!item?.rows?.length) continue
+    const code = normalizeBoqCode(item.boqCode)
+    if (!unassignedGroups.has(code)) unassignedGroups.set(code, { code, rowCount: 0, total: 0, missingCostCount: 0, missingQuantityCount: 0, incompleteCount: 0 })
+    const group = unassignedGroups.get(code)
+    for (const row of item.rows) {
+      if (!isPopulatedProjectRow(row)) continue
+      const values = getRowDerivedValues(row), hasCost = values.usedCost !== null, hasQuantity = values.boqQty !== null, hasTotal = values.totalCost !== null
+      unassignedRowCount++; group.rowCount++
+      if (hasCost && hasQuantity && hasTotal) { unassignedTotal += values.totalCost; group.total += values.totalCost }
+      if (!hasCost) { unassignedMissingCostCount++; group.missingCostCount++ }
+      if (!hasQuantity) { unassignedMissingQuantityCount++; group.missingQuantityCount++ }
+      if (!hasCost || !hasQuantity) group.incompleteCount++
+      if (row.override !== null) unassignedOverriddenCount++
+    }
+  }
+  total += unassignedTotal
   // Count coded BOQ groups per sheet. Reusing a code on another sheet represents
   // another sheet-level BOQ item and should contribute to the displayed metric.
-  const boqItemCount = sheetSummaries.reduce((count, sheet) => count + sheet.boqGroups.filter((group) => group.code).length, 0)
+  const boqItemCount = sheetSummaries.reduce((count, sheet) => count + sheet.boqGroups.filter((group) => group.code).length, 0) + unassignedItems.filter((item) => normalizeBoqCode(item.boqCode)).length
+  const unassignedIncompleteCount = [...unassignedGroups.values()].reduce((sum, group) => sum + group.incompleteCount, 0)
 
   return {
     total,
     sheetCount: sheets.length,
-    rowCount,
+    rowCount: rowCount + unassignedRowCount,
     boqItemCount,
-    missingCostCount,
-    missingQuantityCount,
-    incompleteCount: sheetSummaries.reduce((sum, sheet) => sum + sheet.incompleteCount, 0),
-    overriddenCount,
+    missingCostCount: missingCostCount + unassignedMissingCostCount,
+    missingQuantityCount: missingQuantityCount + unassignedMissingQuantityCount,
+    incompleteCount: sheetSummaries.reduce((sum, sheet) => sum + sheet.incompleteCount, 0) + unassignedIncompleteCount,
+    overriddenCount: overriddenCount + unassignedOverriddenCount,
     sheets: sheetSummaries,
+    ...(unassignedItems.length ? { unassigned: { id: 'unassigned', name: 'Unassigned', total: unassignedTotal, rowCount: unassignedRowCount, missingCostCount: unassignedMissingCostCount, missingQuantityCount: unassignedMissingQuantityCount, overriddenCount: unassignedOverriddenCount, incompleteCount: unassignedIncompleteCount, boqGroups: [...unassignedGroups.values()] } } : {}),
   }
 }

@@ -48,13 +48,15 @@ function activeFilter(filter = {}) {
   return Boolean(filter.search || filter.condition || filter.selected !== null)
 }
 
-export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, showImages = true }) {
+export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, onRequestReportRemark, showImages = true }) {
   const preferences=useUiStore((state)=>state.preferences)
   const projectId = useWorkspaceStore((state) => state.project?.id)
   const positionKey = projectId ? gridPositionKey(projectId, sheet.id) : null
   const mountedPositionKeyRef = useRef(positionKey)
   const positionUrlRef = useRef(typeof window === 'undefined' ? '' : window.location.href)
-  const restorePosition = readStoredGridPosition(typeof window === 'undefined' ? null : window.sessionStorage, positionKey, positionUrlRef.current)
+  const restorePosition = readStoredGridPosition(typeof window === 'undefined' ? null : window.sessionStorage, positionKey)
+  const restorePositionRef = useRef(restorePosition)
+  restorePositionRef.current = restorePosition
   const restorePendingRef = useRef(Boolean(restorePosition))
   const positionWriteFrameRef = useRef(null)
   const scrollPositionRef = useRef({ scrollTop: Number(restorePosition?.scrollTop) || 0, scrollLeft: Number(restorePosition?.scrollLeft) || 0 })
@@ -233,6 +235,9 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
     },
     overscan: 12,
   })
+  const virtualizerRef = useRef(virtualizer)
+  virtualizerRef.current = virtualizer
+  const activeRowIndexRef = useRef(-1)
   const {
     activeCell: active,
     setActiveCell: setActive,
@@ -277,33 +282,61 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       writeGridPosition()
     })
   }, [writeGridPosition])
+  const writeGridPositionRef = useRef(writeGridPosition)
+  writeGridPositionRef.current = writeGridPosition
   useEffect(() => {
-    if (!restorePosition) return undefined
+    const savedPosition = restorePositionRef.current
+    if (!savedPosition) return undefined
     let secondFrame = 0
+    let visibilityFrame = 0
+    let cellVisibilityFrame = 0
     const firstFrame = window.requestAnimationFrame(() => {
-      virtualizer.measure()
+      virtualizerRef.current.measure()
       secondFrame = window.requestAnimationFrame(() => {
         const scroller = parentRef.current
         if (scroller) {
-          scroller.scrollTop = Math.max(0, Number(restorePosition.scrollTop) || 0)
-          scroller.scrollLeft = Math.max(0, Number(restorePosition.scrollLeft) || 0)
+          scroller.scrollTop = Math.max(0, Number(savedPosition.scrollTop) || 0)
+          scroller.scrollLeft = Math.max(0, Number(savedPosition.scrollLeft) || 0)
         }
         scrollPositionRef.current = {
-          scrollTop: Math.max(0, Number(restorePosition.scrollTop) || 0),
-          scrollLeft: Math.max(0, Number(restorePosition.scrollLeft) || 0),
+          scrollTop: Math.max(0, Number(savedPosition.scrollTop) || 0),
+          scrollLeft: Math.max(0, Number(savedPosition.scrollLeft) || 0),
         }
         restorePendingRef.current = false
-        writeGridPosition()
+        visibilityFrame = window.requestAnimationFrame(() => {
+          const rowIndex = activeRowIndexRef.current
+          if (rowIndex >= 0) virtualizerRef.current.scrollToIndex(rowIndex, { align: 'auto' })
+          cellVisibilityFrame = window.requestAnimationFrame(() => {
+          const currentScroller = parentRef.current
+          const activeElement = currentScroller?.querySelector('.active-cell')
+          if (!currentScroller || !activeElement) return
+          const viewport = currentScroller.getBoundingClientRect()
+          const cell = activeElement.getBoundingClientRect()
+          if (cell.top < viewport.top) currentScroller.scrollTop -= viewport.top - cell.top
+          else if (cell.bottom > viewport.bottom) currentScroller.scrollTop += cell.bottom - viewport.bottom
+          if (cell.left < viewport.left) currentScroller.scrollLeft -= viewport.left - cell.left
+          else if (cell.right > viewport.right) currentScroller.scrollLeft += cell.right - viewport.right
+          })
+        })
+        writeGridPositionRef.current()
       })
     })
     return () => {
       window.cancelAnimationFrame(firstFrame)
       if (secondFrame) window.cancelAnimationFrame(secondFrame)
+      if (visibilityFrame) window.cancelAnimationFrame(visibilityFrame)
+      if (cellVisibilityFrame) window.cancelAnimationFrame(cellVisibilityFrame)
     }
   }, [])
   useEffect(() => {
     if (!restorePendingRef.current) writeGridPosition()
   }, [writeGridPosition])
+  useEffect(() => {
+    // Selection changes need to be persisted even when the user does not
+    // scroll afterward. This is especially important when leaving via SPA
+    // navigation immediately after selecting a cell.
+    if (!restorePendingRef.current) scheduleGridPositionWrite()
+  }, [active, selectionAnchor, selectionExtent, scheduleGridPositionWrite])
   useEffect(() => {
     const scroller = parentRef.current
     const saveLatestPosition = () => writeStoredGridPosition(window.sessionStorage, mountedPositionKeyRef.current, {
@@ -328,6 +361,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
   }, [])
   fillLayoutRef.current = { rowModel, columns, data: sheet.data }
   const activeRowIndex = rowIndexById.get(active?.rowId) ?? -1
+  activeRowIndexRef.current = activeRowIndex
   const activeColumnIndex = columns.findIndex((column) => column.key === active?.columnKey)
   const fillHandleColumnIndex = selectionBounds
     ? columns.reduce((lastEditable, column, index) => index >= selectionBounds.left && index <= selectionBounds.right && column.editable ? index : lastEditable, -1)
@@ -1456,8 +1490,9 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
           />
           {openFilterKey === column.key && <FilterMenu
             key={column.key}
-            column={column}
-            rows={sheet.data.rows}
+             column={column}
+             rows={sheet.data.rows}
+             filters={filters}
             currentFilter={filter}
             sortDirection={sortDirection}
             hasSort={Boolean(sheet.data.sort)}
@@ -1500,7 +1535,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
                  onContextMenu={(event) => {
                  if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"]')) return
                  event.preventDefault()
-                 setAssemblyContextMenu({ x: event.clientX, y: event.clientY, boqCode: code })
+                  setAssemblyContextMenu({ x: event.clientX, y: event.clientY, boqCode: code, rowId: row.id, sheetId: sheet.id })
                }}
            >
             <span
@@ -1523,7 +1558,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
                  if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
                    event.preventDefault()
                    const rect = event.currentTarget.getBoundingClientRect()
-                   setAssemblyContextMenu({ x: rect.left, y: rect.bottom, boqCode: code })
+                    setAssemblyContextMenu({ x: rect.left, y: rect.bottom, boqCode: code, rowId: row.id, sheetId: sheet.id })
                  }
                }}
              >{virtualRow.index + 1}</span>
@@ -1636,9 +1671,10 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       <span><small>Total Cost</small><b>{formatNumber(costSummaryTooltip.totalCost, { decimals: preferences?.costDecimals, useGrouping: preferences?.useGrouping }) || '—'}{preferences?.currencyLabel ? ` ${preferences.currencyLabel}` : ''}</b></span>
       <span><small>Unit Cost / CQBI</small><b>{formatNumber(costSummaryTooltip.unitCostPerCqbi, { decimals: preferences?.costDecimals, useGrouping: preferences?.useGrouping }) || '—'}{preferences?.currencyLabel ? ` ${preferences.currencyLabel}` : ''}</b></span>
      </div>, document.body)}
-     {assemblyContextMenu && createPortal(<div className="assembly-context-menu" role="menu" style={{ left: Math.min(assemblyContextMenu.x, window.innerWidth - 250), top: Math.min(assemblyContextMenu.y, window.innerHeight - 70) }}>
-       <button ref={assemblyContextMenuButtonRef} type="button" role="menuitem" disabled={!assemblyContextMenu.boqCode || !onRequestSaveAssembly} onClick={() => { const request = { sheetId: sheet.id, boqCode: assemblyContextMenu.boqCode }; setAssemblyContextMenu(null); onRequestSaveAssembly?.(request) }}>Save BOQ item as assembly</button>
-     </div>, document.body)}
+      {assemblyContextMenu && createPortal(<div className="assembly-context-menu" role="menu" style={{ left: Math.max(8, Math.min(assemblyContextMenu.x, window.innerWidth - 270)), top: Math.max(8, Math.min(assemblyContextMenu.y, window.innerHeight - 105)) }}>
+        <button ref={assemblyContextMenuButtonRef} type="button" role="menuitem" disabled={!assemblyContextMenu.boqCode || !onRequestSaveAssembly} onClick={() => { const request = { sheetId: assemblyContextMenu.sheetId, boqCode: assemblyContextMenu.boqCode }; setAssemblyContextMenu(null); onRequestSaveAssembly?.(request) }}>Save BOQ item as assembly</button>
+        <button type="button" role="menuitem" disabled={!assemblyContextMenu.rowId || !onRequestReportRemark} onClick={() => { const request = { sheetId: assemblyContextMenu.sheetId, rowId: assemblyContextMenu.rowId }; setAssemblyContextMenu(null); onRequestReportRemark?.(request) }}>Add / Edit Reports Remark</button>
+      </div>, document.body)}
      {suggestionPosition && suggestionValues.length > 0 && createPortal(<div className="cell-suggestion-popup" style={suggestionPosition}>
       <div className="cell-suggestion-heading">{editorColumnKey === 'unit' ? 'Suggested units' : 'Suggestions'} <span>{suggestionValues.length}</span></div>
       <div id="cell-suggestion-list" role="listbox" aria-label={editorColumnKey === 'unit' ? 'Common unit suggestions' : 'Previous cell values'}>

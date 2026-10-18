@@ -38,19 +38,139 @@ test('group save flushes pending sheets then saves the supplier snapshot togethe
   coordinator.schedule(sheet('one', 1))
   await coordinator.saveGroup(() => [sheet('one', 2), sheet('two', 3)])
   assert.deepEqual(calls, [['single', 'one', 1], ['group', 2, 3]])
-  assert.deepEqual(statuses, ['Saving...', 'Saved'])
+  assert.deepEqual(statuses, ['Saving...', 'Saving...', 'Saved'])
 })
 
-test('group failure exposes failed status and keeps initial sheets retryable', async () => {
-  const writes = [], statuses = []
-  const coordinator = createSaveCoordinator(async (value) => { writes.push(value.id) },
-    async () => { throw new Error('group offline') })
-  coordinator.subscribe('one', (status, error) => statuses.push([status, error?.message]))
-  coordinator.schedule(sheet('one', 1))
-  await assert.rejects(coordinator.saveGroup([sheet('one', 2)]), /group offline/)
+test('failed group without prior individual saves retries both sheets atomically', async () => {
+  const singles = [], groups = [], statuses = []
+  let fail = true
+  const coordinator = createSaveCoordinator(async (value) => { singles.push(value.id) },
+    async (values) => { groups.push(values.map((value) => [value.id, value.data.value])); if (fail) throw new Error('group offline') })
+  coordinator.subscribe('one', (status, error) => statuses.push(['one', status, error?.message]))
+  coordinator.subscribe('two', (status, error) => statuses.push(['two', status, error?.message]))
+  await assert.rejects(coordinator.saveGroup([sheet('one', 2), sheet('two', 3)]), /group offline/)
+  fail = false
   await coordinator.retry('one')
-  assert.deepEqual(writes, ['one', 'one'])
-  assert.deepEqual(statuses.map(([status]) => status), ['Saving...', 'Save failed', 'Saving...', 'Saved'])
+  assert.deepEqual(singles, [])
+  assert.deepEqual(groups, [[['one', 2], ['two', 3]], [['one', 2], ['two', 3]]])
+  for (const id of ['one', 'two']) assert.deepEqual(statuses.filter(([sheetId]) => sheetId === id).map(([, status]) => status), ['Saving...', 'Save failed', 'Saving...', 'Saved'])
+})
+
+test('failed groups remain dirty for project and all-project flushes', async () => {
+  const coordinator = createSaveCoordinator(async () => {}, async () => { throw new Error('storage full') })
+  await assert.rejects(coordinator.saveGroup([sheet('one'), sheet('two')]), /storage full/)
+  await assert.rejects(coordinator.flushProject('project'), /storage full/)
+  await assert.rejects(coordinator.flushAll(), /storage full/)
+  await assert.rejects(coordinator.retry('two'), /storage full/)
+})
+
+test('group retry uses newer edits and never writes an affected sheet individually', async () => {
+  const groups = [], singles = []
+  let fail = true
+  let first = sheet('one', 1)
+  const coordinator = createSaveCoordinator(async (value) => { singles.push(value) }, async (values) => {
+    groups.push(values.map((value) => value.data.value))
+    if (fail) throw new Error('offline')
+  })
+  await assert.rejects(coordinator.saveGroup(() => [first, sheet('two', 2)]), /offline/)
+  first = sheet('one', 3)
+  coordinator.schedule(first)
+  fail = false
+  await coordinator.flushProject('project')
+  assert.deepEqual(groups, [[1, 2], [3, 2]])
+  assert.deepEqual(singles, [])
+})
+
+test('a later edit automatically retries a failed group instead of remaining Saving forever', async () => {
+  let fail = true
+  const writes = []
+  let signalSaved
+  const saved = new Promise((resolve) => { signalSaved = resolve })
+  const coordinator = createSaveCoordinator(async () => { throw new Error('An affected sheet must not save alone.') }, async (values) => {
+    writes.push(values.map((value) => value.data.value))
+    if (fail) throw new Error('offline')
+    signalSaved()
+  })
+  await assert.rejects(coordinator.saveGroup([sheet('one', 1), sheet('two', 2)]), /offline/)
+  fail = false
+  coordinator.schedule(sheet('one', 3))
+  await saved
+  assert.deepEqual(writes, [[1, 2], [3, 2]])
+})
+
+test('an edit arriving during a grouped write is saved before the group reports Saved', async () => {
+  const groups = [], statuses = []
+  let releaseFirst, signalStarted
+  const firstWrite = new Promise((resolve) => { releaseFirst = resolve })
+  const started = new Promise((resolve) => { signalStarted = resolve })
+  const coordinator = createSaveCoordinator(async () => { throw new Error('An affected sheet must not save alone.') }, async (values) => {
+    groups.push(values.map((value) => value.data.value))
+    if (groups.length === 1) { signalStarted(); await firstWrite }
+  })
+  coordinator.subscribe('one', (status) => statuses.push(status))
+  const saving = coordinator.saveGroup([sheet('one', 1), sheet('two', 2)])
+  await started
+  coordinator.schedule(sheet('one', 3))
+  releaseFirst()
+  await saving
+  assert.deepEqual(groups, [[1, 2], [3, 2]])
+  assert.deepEqual(statuses, ['Saving...', 'Saving...', 'Saved'])
+})
+
+test('concurrent retry and flush share one grouped transaction', async () => {
+  let writes = 0, fail = true
+  const coordinator = createSaveCoordinator(async () => {}, async () => { writes++; if (fail) throw new Error('offline') })
+  await assert.rejects(coordinator.saveGroup([sheet('one'), sheet('two')]), /offline/)
+  fail = false
+  await Promise.all([coordinator.retry('one'), coordinator.retry('two'), coordinator.flushProject('project')])
+  assert.equal(writes, 2)
+})
+
+test('overlapping groups retain all affected sheets and the latest values', async () => {
+  const writes = []
+  let releaseFirst, signalStarted
+  const firstWrite = new Promise((resolve) => { releaseFirst = resolve })
+  const started = new Promise((resolve) => { signalStarted = resolve })
+  const coordinator = createSaveCoordinator(async () => {}, async (values) => {
+    writes.push(values.map((value) => [value.id, value.data.value]))
+    if (writes.length === 1) { signalStarted(); await firstWrite }
+  })
+  const first = coordinator.saveGroup([sheet('one', 1), sheet('two', 2)])
+  await started
+  const second = coordinator.saveGroup([sheet('two', 4), sheet('three', 5)])
+  releaseFirst()
+  await Promise.all([first, second])
+  assert.deepEqual(writes, [[['one', 1], ['two', 2]], [['one', 1], ['two', 4], ['three', 5]]])
+})
+
+test('a failed older individual write blocks its group until the individual write recovers', async () => {
+  const writes = []
+  let fail = true
+  const coordinator = createSaveCoordinator(async (value) => {
+    writes.push(['single', value.data.value])
+    if (fail) throw new Error('individual offline')
+  }, async (values) => { writes.push(['group', ...values.map((value) => value.data.value)]) })
+  coordinator.schedule(sheet('one', 1))
+  await assert.rejects(coordinator.saveGroup([sheet('one', 2), sheet('two', 3)]), /individual offline/)
+  assert.deepEqual(writes, [['single', 1]])
+  fail = false
+  await coordinator.flushProject('project')
+  assert.deepEqual(writes, [['single', 1], ['single', 1], ['group', 2, 3]])
+})
+
+test('an unrelated worksheet still saves individually while another group awaits retry', async () => {
+  const singles = [], groups = []
+  let fail = true
+  const coordinator = createSaveCoordinator(async (value) => { singles.push(value.id) }, async (values) => {
+    groups.push(values.map((value) => value.id))
+    if (fail) throw new Error('offline')
+  })
+  await assert.rejects(coordinator.saveGroup([sheet('one'), sheet('two')]), /offline/)
+  await coordinator.saveNow(sheet('three'))
+  assert.deepEqual(singles, ['three'])
+  fail = false
+  await coordinator.flushAll()
+  assert.deepEqual(groups, [['one', 'two'], ['one', 'two']])
 })
 
 test('an edit arriving during a write persists the newest snapshot before reporting saved', async () => {

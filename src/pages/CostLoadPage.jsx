@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Boxes, CircleHelp, Eye, EyeOff, ImagePlus, ListPlus, Plus, Redo2, Search, Undo2 } from 'lucide-react'
 import { Modal } from '../components/Modal.jsx'
 import { CostGrid } from '../features/cost-grid/CostGrid.jsx'
@@ -11,6 +11,10 @@ import { normalizeBoqCode } from '../domain/normalization.js'
 import { projectVisibleRowIds } from '../domain/projection.js'
 import { useUiStore } from '../stores/uiStore.js'
 import { AssemblyDialog } from '../features/assemblies/AssemblyDialog.jsx'
+import { RemarkEditor } from '../features/report-remarks/RemarkEditor.jsx'
+import { getReportRemark, resolveReportRemarkTarget, writeReportRemark } from '../domain/reportRemarks.js'
+import { extractRemarkPhrases } from '../domain/remarkSuggestions.js'
+import { saveReportsRemarkWithLearning } from '../features/report-remarks/saveReportsRemark.js'
 
 export function CostLoadPage() {
   const gridActions = useRef(null)
@@ -18,9 +22,11 @@ export function CostLoadPage() {
   const [selectionSummary, setSelectionSummary] = useState(null)
   const [assembliesOpen, setAssembliesOpen] = useState(false)
   const [assemblySource, setAssemblySource] = useState(null)
+  const [reportRemarkTarget, setReportRemarkTarget] = useState(null)
   const [showImages, setShowImages] = useState(() => { try { return localStorage.getItem('boq-cost-load-show-images') !== 'false' } catch { return true } })
   const preferences=useUiStore((state)=>state.preferences)
   const { project, sheets, assemblies, activeSheetId, saveStatus, undoSheet, redoSheet, mutateSheet } = useWorkspaceStore()
+  const seedPhrases = useMemo(() => sheets.flatMap((item) => Object.values(item.data.reportRemarks ?? {}).flatMap(extractRemarkPhrases)), [sheets])
   const sheet = sheets.find((item) => item.id === activeSheetId)
   if (!project || !sheet) return <div className="placeholder-panel">Loading workspace…</div>
   const remarkVisible = !sheet.data.hiddenColumnKeys.includes('remark')
@@ -63,15 +69,15 @@ export function CostLoadPage() {
        <button type="button" className="tool-button toolbar-help-button" aria-label="Worksheet keyboard shortcuts" title="Worksheet keyboard shortcuts" onClick={() => setShortcutHelpOpen(true)}><CircleHelp aria-hidden="true" /><span>Shortcuts</span></button>
     </div>
 
-    <div className="workbook-panel">
-      <div className="workbook-tab-strip">
-        <div className="workbook-identity" title={project.name}>
-          <span>ESTIMATE</span>
-          <strong>{project.name}</strong>
+      <div className="workbook-panel">
+        <div className="workbook-tab-strip">
+          <SheetTabs />
         </div>
-        <SheetTabs />
-      </div>
-       <CostGrid key={sheet.id} sheet={sheet} showHistoryControls={false} actionsRef={gridActions} onSelectionSummary={setSelectionSummary} onRequestSaveAssembly={setAssemblySource} showImages={showImages} />
+       <CostGrid key={sheet.id} sheet={sheet} showHistoryControls={false} actionsRef={gridActions} onSelectionSummary={setSelectionSummary} onRequestSaveAssembly={setAssemblySource} onRequestReportRemark={(target) => {
+         const state = useWorkspaceStore.getState()
+         const resolved = resolveReportRemarkTarget(state.sheets, target)
+         if (resolved) setReportRemarkTarget({ ...resolved, initialValue: getReportRemark(state.sheets, resolved) })
+       }} showImages={showImages} />
       <footer className="workbook-status" aria-label="Worksheet status and totals">
         <span className={`status-live${saveStatus === 'Save failed' ? ' is-error' : ''}`} role="status" aria-live="polite"><i /> {saveStatus}</span>
         <span className="workbook-status-metric"><small>{visibleRows.length === rows.length ? 'Rows' : 'Rows shown'}</small><strong>{visibleRows.length === rows.length ? visibleRows.length.toLocaleString() : `${visibleRows.length.toLocaleString()} / ${rows.length.toLocaleString()}`}</strong></span>
@@ -98,6 +104,28 @@ export function CostLoadPage() {
         <p>Select any cell in a coded BQ item and press <kbd>Ctrl/Cmd</kbd> + <kbd>V</kbd> with an image on the clipboard, or choose <strong>Add Image</strong>. Images appear below the item’s last visible resource row; use <strong>Show Images</strong> / <strong>Hide Images</strong> to control the galleries.</p>
       </div>
     </Modal>}
+    {reportRemarkTarget && (() => {
+      const currentTarget = reportRemarkTarget
+      const itemRows = sheet.data.rows.filter((row) => normalizeBoqCode(row.boqCode) === currentTarget.boqCode)
+      const title = `Reports Remark · ${currentTarget.boqCode || 'Unassigned BQ item'}`
+      const save = (value) => {
+        const validateTarget = () => {
+          const actual = resolveReportRemarkTarget(useWorkspaceStore.getState().sheets, reportRemarkTarget)
+          if (!actual || actual.boqCode !== currentTarget.boqCode || actual.sheetId !== currentTarget.sheetId) throw new Error('The selected BQ item changed while editing. Your draft is still available; close this editor and reopen it for the current item.')
+        }
+        return saveReportsRemarkWithLearning({
+          projectId: useWorkspaceStore.getState().project?.id,
+          sheetId: currentTarget.sheetId,
+          boqCode: currentTarget.boqCode,
+          previousText: currentTarget.initialValue,
+          nextText: value,
+          validateTarget,
+          mutateSheet: () => { useWorkspaceStore.getState().mutateSheet(currentTarget.sheetId, (draft) => writeReportRemark(draft, currentTarget.boqCode, value)) },
+          flushProject: (projectId) => useWorkspaceStore.getState().flushProject(projectId),
+        })
+      }
+      return <RemarkEditor key={`${currentTarget.sheetId}:${currentTarget.rowId}`} dialog title={title} label={`${sheet.name} · ${currentTarget.boqCode || 'Unassigned'} · ${itemRows.length} row${itemRows.length === 1 ? '' : 's'}`} initialValue={currentTarget.initialValue} seedPhrases={seedPhrases} onSave={save} onCancel={() => setReportRemarkTarget(null)} />
+    })()}
     {(assembliesOpen || assemblySource) && <AssemblyDialog
       project={project}
       sheets={sheets}

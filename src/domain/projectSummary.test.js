@@ -73,3 +73,16 @@ test('returns a zero total for projects without populated estimate rows', () => 
     sheets: [{ id: 'A', name: 'A', total: 0, rowCount: 0, missingCostCount: 0, missingQuantityCount: 0, overriddenCount: 0, incompleteCount: 0, boqGroups: [] }],
   })
 })
+
+test('includes unassigned resource rows in project metrics without counting a synthetic sheet', () => {
+  const unassigned = [{ id: 'u1', boqCode: 'U-1', rows: [
+    { id: 'u-row', boqCode: 'U-1', resource: 'Stored resource', cqbi: 1, unit: 'item', cr: 1, rate: 10, override: null, boqQty: 3, remark: '' },
+  ] }]
+  const result = summarizeProject([sheet('A', [])], unassigned)
+  assert.equal(result.total, 30)
+  assert.equal(result.sheetCount, 1)
+  assert.equal(result.rowCount, 1)
+  assert.equal(result.boqItemCount, 1)
+  assert.equal(result.unassigned.total, 30)
+  assert.equal(result.unassigned.rowCount, 1)
+})

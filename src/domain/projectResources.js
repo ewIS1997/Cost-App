@@ -17,14 +17,15 @@ export function summarizeProjectResources(sheets = []) {
       if (!key) continue
       if (!groups.has(key)) groups.set(key, {
         key, name: clean(row.resource), unit: clean(row.unit), quantity: 0,
-         incompleteQuantityLines: 0, incompleteCostLines: 0, lineCount: 0, totalCost: 0, costLineCount: 0, rates: new Set(), blankRateLines: 0,
+          incompleteQuantityLines: 0, incompleteCostLines: 0, lineCount: 0, totalCost: 0, costLineCount: 0, rates: new Set(), rateExpressions: new Set(), blankRateLines: 0,
         references: [],
       })
       const group = groups.get(key)
       group.lineCount++
       group.references.push({ sheetId: sheet.id, rowId: row.id })
-       if (typeof row.rate === 'number' && Number.isFinite(row.rate)) group.rates.add(row.rate)
-       else group.blankRateLines++
+        if (typeof row.rate === 'number' && Number.isFinite(row.rate)) group.rates.add(row.rate)
+        else group.blankRateLines++
+        group.rateExpressions.add(row.expressions?.rate ?? null)
        const totalCost = getTotalCost(row)
        if (totalCost === null) group.incompleteCostLines++
        else { group.totalCost += totalCost; group.costLineCount++ }
@@ -39,7 +40,9 @@ export function summarizeProjectResources(sheets = []) {
   const summarized = [...groups.values()].map((group) => {
     const rates = [...group.rates]
     const rateStatus = rates.length > 1 ? 'multiple' : rates.length === 0 ? 'missing' : group.blankRateLines ? 'incomplete' : 'consistent'
-    return { ...group, totalCost: group.costLineCount ? group.totalCost : null, rates, rateStatus, rate: rates.length === 1 && group.blankRateLines === 0 ? rates[0] : null }
+    const [onlyRateExpression] = group.rateExpressions
+    const rateExpression = rateStatus === 'consistent' && group.rateExpressions.size === 1 && onlyRateExpression !== null ? onlyRateExpression : null
+    return { ...group, totalCost: group.costLineCount ? group.totalCost : null, rates, rateStatus, rate: rates.length === 1 && group.blankRateLines === 0 ? rates[0] : null, rateExpression }
   }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.unit.localeCompare(b.unit, undefined, { sensitivity: 'base' }))
   const projectTotalCost = summarized.reduce((total, resource) => total + (resource.totalCost ?? 0), 0)
   return summarized.map((resource) => ({

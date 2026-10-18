@@ -1,6 +1,7 @@
 import { APP_FONT_FAMILIES, createAppSettings, createBlankRow, createBlankWorksheet, createId, createProjectRecord, createSheetRecord, normalizeBoqCode, normalizeResourceText, normalizeText, parseNumeric } from '../domain/normalization.js'
 import { DEFAULT_COLUMN_WIDTHS, DEFAULT_FILTER } from '../domain/constants.js'
 import { validateAllProjectsBackup, validateProjectBackup, validateProject, validateWorksheet } from '../domain/validation.js'
+import { migrateRfiDocumentV1, migrateRfiDocumentV2, migrateRfiDocumentV3, migrateRfiDocumentV4, migrateRfiDocumentV5 } from '../domain/rfiDocument.js'
 
 // Stored worksheet, app settings and JSON backup versions evolve independently.
 function addUnitColumnShape(worksheet) {
@@ -169,13 +170,37 @@ export function migrateAppSettings(settings) {
 
 export function migrateBackup(value,options={}) {
   if (value?.backupType==='boq-cost-load-project') {
-    const migrated={...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets ?? [])}
+    if (![1, 2, 3, 4, 5, 6, 7].includes(value.schemaVersion)) throw new Error('Unsupported project backup type or schema version.')
+    if (value.schemaVersion === 1) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 2) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 3) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 4) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 5) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    const oldDocuments = value.rfiDocuments ?? []
+    const migratedDocuments = value.schemaVersion === 2 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(migrateRfiDocumentV2(migrateRfiDocumentV1(document))))))
+      : value.schemaVersion === 3 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(migrateRfiDocumentV2(document)))))
+          : value.schemaVersion === 4 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(document))))
+            : value.schemaVersion === 5 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(document)))
+              : value.schemaVersion === 6 ? oldDocuments.map(migrateRfiDocumentV5) : undefined
+    const migrated={...value,schemaVersion:7,assemblies:value.assemblies??[],...(value.schemaVersion===1?{rfiDocuments:[],rfiImages:[]} : migratedDocuments ? {rfiDocuments:migratedDocuments} : {}),sheets:addUnitToBackupSheets(value.sheets ?? [])}
     const errors=validateProjectBackup(migrated)
     if (errors.length) throw new Error(errors.join(' '))
     return migrated
   }
   if (value?.backupType==='boq-cost-load-all-projects') {
-    const migrated={...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets ?? [])}
+    if (![1, 2, 3, 4, 5, 6, 7].includes(value.schemaVersion)) throw new Error('Unsupported all-projects backup type or schema version.')
+    if (value.schemaVersion === 1) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 2) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 3) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 4) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    if (value.schemaVersion === 5) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
+    const oldDocuments = value.rfiDocuments ?? []
+    const migratedDocuments = value.schemaVersion === 2 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(migrateRfiDocumentV2(migrateRfiDocumentV1(document))))))
+      : value.schemaVersion === 3 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(migrateRfiDocumentV2(document)))))
+          : value.schemaVersion === 4 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(document))))
+            : value.schemaVersion === 5 ? oldDocuments.map((document) => migrateRfiDocumentV5(migrateRfiDocumentV4(document)))
+              : value.schemaVersion === 6 ? oldDocuments.map(migrateRfiDocumentV5) : undefined
+    const migrated={...value,schemaVersion:7,assemblies:value.assemblies??[],...(value.schemaVersion===1?{rfiDocuments:[],rfiImages:[]} : migratedDocuments ? {rfiDocuments:migratedDocuments} : {}),settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets ?? [])}
     const errors=validateAllProjectsBackup(migrated)
     if(errors.length) throw new Error(errors.join(' '))
     return migrated

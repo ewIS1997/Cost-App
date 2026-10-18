@@ -3,7 +3,8 @@ import { ArrowDownAZ, ArrowUpAZ, Check, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { DEFAULT_FILTER } from '../../domain/constants.js'
 import { parseNumeric } from '../../domain/normalization.js'
-import { getProjectionValue, isNumericFilterColumn } from '../../domain/projection.js'
+import { getProjectionValue, isNumericFilterColumn, projectVisibleRowIds } from '../../domain/projection.js'
+import { buildAppliedSelection, filterValuesForColumn, selectionForSearch } from './filterSelection.js'
 
 const textConditions = [
   ['contains', 'Contains'], ['notContains', 'Does not contain'], ['equals', 'Equals'],
@@ -16,23 +17,33 @@ const numberConditions = [
   ['between', 'Between'], ['isBlank', 'Is blank'], ['isNotBlank', 'Is not blank'],
 ]
 
-export function FilterMenu({ column, rows, currentFilter, sortDirection, hasSort, onApply, onClear, onSort, onClose, triggerElement }) {
+export function FilterMenu({ column, rows, filters = {}, currentFilter, sortDirection, hasSort, onApply, onClear, onSort, onClose, triggerElement }) {
   const rootRef = useRef(null)
   const searchInputRef = useRef(null)
   const [position, setPosition] = useState({ left: 12, top: 90, maxHeight: 480 })
   const numeric = isNumericFilterColumn(column.key)
   const [draft, setDraft] = useState(() => ({ ...DEFAULT_FILTER, ...currentFilter, selected: currentFilter.selected === null ? null : [...currentFilter.selected] }))
   const [valueSearch, setValueSearch] = useState('')
+  const [searchSelection, setSearchSelection] = useState(() => new Set())
+  const [addCurrentSelection, setAddCurrentSelection] = useState(false)
   const [selectedOnly, setSelectedOnly] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(Boolean(currentFilter.condition || currentFilter.search))
   const [conditionError, setConditionError] = useState('')
   const applyRef = useRef(null)
-  const values = useMemo(() => [...new Set(rows.map((row) => String(getProjectionValue(row, column.key) ?? '')))]
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })), [rows, column.key])
-  const searchedValues = values.filter((value) => (value || '(Blanks)').toLocaleLowerCase().includes(valueSearch.trim().toLocaleLowerCase()))
-  const selectedSet = draft.selected === null ? new Set(values) : new Set(draft.selected)
-  const displayedValues = searchedValues.filter((value) => !selectedOnly || selectedSet.has(value)).slice(0, 200)
-   const allDisplayedSelected = displayedValues.length > 0 && displayedValues.every((value) => selectedSet.has(value))
+  const values = useMemo(() => {
+    const availableRows = filterValuesForColumn(rows, filters, column.key, projectVisibleRowIds)
+    return [...new Set(availableRows.map((row) => String(getProjectionValue(row, column.key) ?? '')))]
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+  }, [rows, filters, column.key])
+  const searchedValues = useMemo(() => {
+    const query = valueSearch.trim().toLocaleLowerCase()
+    return values.filter((value) => !query || (value || '(Blanks)').toLocaleLowerCase().includes(query))
+  }, [values, valueSearch])
+  const searchMode = Boolean(valueSearch.trim())
+  const selectedSet = searchMode ? searchSelection : draft.selected === null ? new Set(values) : new Set(draft.selected)
+  const selectableValues = selectedOnly ? searchedValues.filter((value) => selectedSet.has(value)) : searchedValues
+  const displayedValues = selectableValues.slice(0, 200)
+  const allDisplayedSelected = displayedValues.length > 0 && displayedValues.every((value) => selectedSet.has(value))
   const selectedCount = values.filter((value) => selectedSet.has(value)).length
 
   useEffect(() => {
@@ -77,21 +88,50 @@ export function FilterMenu({ column, rows, currentFilter, sortDirection, hasSort
   }, [onClose, triggerElement])
 
   const updateDraft = (updates) => setDraft((current) => ({ ...current, ...updates }))
+  const updateValueSearch = (query) => {
+    setValueSearch(query)
+    setSelectedOnly(false)
+    setSearchSelection(selectionForSearch(values, query))
+  }
   const toggleValue = (value) => {
+    if (searchMode) {
+      setSearchSelection((current) => {
+        const next = new Set(current)
+        if (next.has(value)) next.delete(value)
+        else next.add(value)
+        return next
+      })
+      return
+    }
     const next = new Set(selectedSet)
     if (next.has(value)) next.delete(value)
     else next.add(value)
     updateDraft({ selected: next.size === values.length ? null : [...next] })
   }
   const toggleDisplayedValues = () => {
+    if (searchMode) {
+      setSearchSelection((current) => {
+        const next = new Set(current)
+        if (allDisplayedSelected) displayedValues.forEach((value) => next.delete(value))
+        else displayedValues.forEach((value) => next.add(value))
+        return next
+      })
+      return
+    }
     const next = new Set(selectedSet)
      if (allDisplayedSelected) displayedValues.forEach((value) => next.delete(value))
      else displayedValues.forEach((value) => next.add(value))
     updateDraft({ selected: next.size === values.length ? null : [...next] })
   }
-  const selectAllValues = (selectAll) => updateDraft({ selected: selectAll ? null : [] })
+  const selectAllValues = (selectAll) => {
+    if (searchMode) {
+      setSearchSelection(selectAll ? new Set(searchedValues) : new Set())
+      return
+    }
+    updateDraft({ selected: selectAll ? null : [] })
+  }
   const apply = useCallback(() => {
-    if (numeric && !['', 'isBlank', 'isNotBlank'].includes(draft.condition)) {
+    if (!searchMode && numeric && !['', 'isBlank', 'isNotBlank'].includes(draft.condition)) {
       const first = parseNumeric(draft.conditionValue)
       const second = parseNumeric(draft.conditionValue2)
       if (first.error || first.value === null || (draft.condition === 'between' && (second.error || second.value === null))) {
@@ -100,12 +140,23 @@ export function FilterMenu({ column, rows, currentFilter, sortDirection, hasSort
       }
     }
     setConditionError('')
-    onApply(draft)
-  }, [numeric, draft, onApply])
-    useEffect(() => { applyRef.current = apply }, [apply])
+    if (searchMode && searchedValues.length === 0) return
+    const nextFilter = searchMode
+      ? {
+          ...draft,
+          search: '',
+          condition: '',
+          conditionValue: '',
+          conditionValue2: '',
+          selected: buildAppliedSelection(searchSelection, currentFilter.selected, addCurrentSelection),
+        }
+      : draft
+    onApply(nextFilter)
+  }, [numeric, draft, onApply, searchMode, searchedValues.length, searchSelection, currentFilter.selected, addCurrentSelection])
+  useEffect(() => { applyRef.current = apply }, [apply])
 
   const appShell = document.querySelector('.app-shell')
-  const themeClass = appShell?.classList.contains('theme-dark') ? ' theme-dark' : appShell?.classList.contains('theme-warm') ? ' theme-warm' : ''
+  const themeClass = appShell?.classList.contains('theme-neon') ? ' theme-neon' : appShell?.classList.contains('theme-dark') ? ' theme-dark' : appShell?.classList.contains('theme-warm') ? ' theme-warm' : ''
   return createPortal(<div className={`filter-menu${themeClass}`} role="dialog" aria-label={`${column.label} filter`} ref={rootRef} style={position} onClick={(event) => event.stopPropagation()}>
     <div className="filter-menu-heading"><div className="filter-title"><span>FILTER BY</span><strong>{column.label}</strong></div><button type="button" aria-label="Close filter" onClick={() => { onClose(); triggerElement?.focus() }}><X /></button></div>
     <div className="filter-sort-actions" aria-label="Sort values">
@@ -113,12 +164,13 @@ export function FilterMenu({ column, rows, currentFilter, sortDirection, hasSort
       <button type="button" aria-pressed={sortDirection === 'desc'} title={numeric ? 'Largest to smallest' : 'Sort Z to A'} onClick={() => onSort('desc')}><ArrowDownAZ /><span>{numeric ? 'Largest first' : 'Z to A'}</span></button>
       {hasSort && <button type="button" className="filter-sort-reset" onClick={() => onSort(null)} title="Restore original order">Reset</button>}
     </div>
-    <label className="filter-field-label filter-value-search">Search values<input ref={searchInputRef} type="search" value={valueSearch} onChange={(event) => setValueSearch(event.target.value)} placeholder="Type to find a value…" /></label>
+    <label className="filter-field-label filter-value-search">Search values<input ref={searchInputRef} type="search" value={valueSearch} onChange={(event) => updateValueSearch(event.target.value)} placeholder="Type to find a value…" /></label>
     <div className="filter-selection-tools">
-      <label className="filter-select-visible"><input type="checkbox" checked={allDisplayedSelected} onChange={toggleDisplayedValues} /> Select visible</label>
-      <div><button type="button" onClick={() => selectAllValues(true)}>All</button><button type="button" onClick={() => selectAllValues(false)}>None</button></div>
+      <label className="filter-select-visible"><input type="checkbox" checked={allDisplayedSelected} onChange={toggleDisplayedValues} /> {searchMode ? 'Select visible' : 'Select all visible'}</label>
+      <div><button type="button" onClick={() => selectAllValues(true)}>{searchMode ? 'All results' : 'All'}</button><button type="button" onClick={() => selectAllValues(false)}>{searchMode ? 'No results' : 'None'}</button></div>
     </div>
-    <div className="filter-values-heading"><span>{selectedCount} of {values.length} selected · showing {displayedValues.length} of {searchedValues.length}</span><label><input type="checkbox" checked={selectedOnly} onChange={(event) => setSelectedOnly(event.target.checked)} /> Selected only</label></div>
+    {searchMode && Array.isArray(currentFilter.selected) && <label className="filter-add-selection"><input type="checkbox" checked={addCurrentSelection} onChange={(event) => setAddCurrentSelection(event.target.checked)} /> Add current selection to filter</label>}
+    <div className="filter-values-heading"><span>{searchMode ? `${searchSelection.size} search results selected · showing ${displayedValues.length} of ${selectableValues.length} (${searchedValues.length} matches)` : `${selectedCount} of ${values.length} selected · showing ${displayedValues.length} of ${selectableValues.length}`}</span><label><input type="checkbox" checked={selectedOnly} onChange={(event) => setSelectedOnly(event.target.checked)} /> Selected only</label></div>
     <div className="filter-values-list" role="group" aria-label={`${column.label} values`}>
       {displayedValues.length ? displayedValues.map((value) => <label key={value} title={value || 'Blank value'}>
         <input type="checkbox" checked={selectedSet.has(value)} onChange={() => toggleValue(value)} />
@@ -145,8 +197,8 @@ export function FilterMenu({ column, rows, currentFilter, sortDirection, hasSort
       </div>}
     </div>
     <div className="filter-menu-footer">
-      <button type="button" className="filter-clear" onClick={() => { setDraft({ ...DEFAULT_FILTER }); setValueSearch(''); setConditionError(''); onClear() }}>Clear filter</button>
-      <button type="button" className="filter-apply" onClick={apply}><Check /> Apply</button>
+      <button type="button" className="filter-clear" onClick={() => { setDraft({ ...DEFAULT_FILTER }); setValueSearch(''); setSearchSelection(new Set()); setConditionError(''); onClear() }}>Clear filter</button>
+      <button type="button" className="filter-apply" disabled={searchMode && searchedValues.length === 0} onClick={apply}><Check /> Apply</button>
     </div>
   </div>, document.body)
 }

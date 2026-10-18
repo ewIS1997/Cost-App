@@ -42,6 +42,39 @@ test('reports distinct rates as multiple and preserves their values alongside mi
   assert.equal(getProjectResourceKey(' Glass ', ' M² '), getProjectResourceKey('glass', 'm²'))
 })
 
+test('exposes a shared rate equation only when every matching row has the same equation', () => {
+  const equation = '5(30+12)'
+  const shared = summarizeProjectResources([
+    sheet('first', [row('one', { rate: 210, expressions: { rate: equation } })]),
+    sheet('second', [row('two', { rate: 210, expressions: { rate: equation } })], 1),
+  ])[0]
+  assert.equal(shared.rateExpression, equation)
+
+  const mixedWithPlain = summarizeProjectResources([sheet('mixed', [
+    row('equation', { rate: 210, expressions: { rate: equation } }),
+    row('plain', { rate: 210 }),
+  ])])[0]
+  assert.equal(mixedWithPlain.rateExpression, null)
+
+  const differentEquations = summarizeProjectResources([sheet('different', [
+    row('first', { rate: 210, expressions: { rate: equation } }),
+    row('second', { rate: 210, expressions: { rate: '200+10' } }),
+  ])])[0]
+  assert.equal(differentEquations.rateExpression, null)
+
+  const multipleRates = summarizeProjectResources([sheet('multiple', [
+    row('first', { rate: 210, expressions: { rate: equation } }),
+    row('second', { rate: 211, expressions: { rate: '200+11' } }),
+  ])])[0]
+  assert.equal(multipleRates.rateExpression, null)
+
+  const missingRate = summarizeProjectResources([sheet('missing', [
+    row('first', { rate: 210, expressions: { rate: equation } }),
+    row('second', { rate: null }),
+  ])])[0]
+  assert.equal(missingRate.rateExpression, null)
+})
+
 test('aggregates project resource total cost across sheets, honoring row overrides', () => {
   const groups = summarizeProjectResources([
     sheet('second', [row('b', { boqQty: 4 }), row('override', { resource: 'Steel', unit: 'kg', override: 10 })], 1),

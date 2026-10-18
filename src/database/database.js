@@ -1,6 +1,7 @@
 import Dexie from 'dexie'
-import { DATABASE_NAME, DATABASE_SCHEMA_VERSION } from '../domain/constants.js'
+import { DATABASE_NAME } from '../domain/constants.js'
 import { migrateUnitColumn, migrateWorksheetData } from './migrations.js'
+import { migrateRfiDocumentV1, migrateRfiDocumentV2, migrateRfiDocumentV3, migrateRfiDocumentV4, migrateRfiDocumentV5 } from '../domain/rfiDocument.js'
 import { normalizeBoqCode } from '../domain/normalization.js'
 
 export const database = new Dexie(DATABASE_NAME)
@@ -22,7 +23,7 @@ const withAttachments={
   attachments: 'id, projectId, sheetId, [sheetId+boqCode], [projectId+sheetId]',
 }
 database.version(5).stores(withAttachments)
-database.version(DATABASE_SCHEMA_VERSION).stores({
+database.version(6).stores({
   ...withAttachments,
   attachmentBlobs: 'id, projectId, sheetId',
 }).upgrade(async(transaction)=>{
@@ -40,4 +41,90 @@ database.version(DATABASE_SCHEMA_VERSION).stores({
       return metadata
     }))
   }
+})
+database.version(7).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+})
+database.version(8).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+})
+database.version(9).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+})
+database.version(10).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+}).upgrade(async (transaction) => {
+  await transaction.table('rfiDocuments').toCollection().modify(function (document) {
+    this.value = migrateRfiDocumentV1(document)
+  })
+})
+database.version(11).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+}).upgrade(async (transaction) => {
+  await transaction.table('rfiDocuments').toCollection().modify(function (document) {
+    this.value = migrateRfiDocumentV2(document)
+  })
+})
+database.version(12).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+}).upgrade(async (transaction) => {
+  await transaction.table('rfiDocuments').toCollection().modify(function (document) {
+    this.value = migrateRfiDocumentV3(document)
+  })
+})
+database.version(13).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+}).upgrade(async (transaction) => {
+  await transaction.table('rfiDocuments').toCollection().modify(function (document) {
+    this.value = migrateRfiDocumentV4(document)
+  })
+})
+database.version(14).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+}).upgrade(async (transaction) => {
+  await transaction.table('rfiDocuments').toCollection().modify(function (document) {
+    this.value = migrateRfiDocumentV5(document)
+  })
 })

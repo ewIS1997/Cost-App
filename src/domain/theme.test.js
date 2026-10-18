@@ -5,6 +5,8 @@ import { resolveDarkTheme } from './theme.js'
 test('explicit app themes override the saved project and system themes', () => {
   assert.equal(resolveDarkTheme('light', true, true), false)
   assert.equal(resolveDarkTheme('dark', false, false), true)
+  assert.equal(resolveDarkTheme('neon', false, false), true)
+  assert.equal(resolveDarkTheme('neon', true, true), true)
   assert.equal(resolveDarkTheme('warm', true, true), false)
 })
 

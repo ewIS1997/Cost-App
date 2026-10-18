@@ -1,9 +1,12 @@
 import { COLUMN_DEFINITIONS, COLUMN_KEYS } from './columns.js'
-import { ASSEMBLY_LINE_LIMIT, ASSEMBLY_NAME_LIMIT, BOQ_CODE_LIMIT, COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN, PROJECT_NAME_LIMIT, REMARK_LIMIT, RESOURCE_LIMIT, ROW_LIMIT, SHEET_LIMIT, SHEET_NAME_LIMIT, UNIT_LIMIT, NUMERIC_ABSOLUTE_LIMIT } from './constants.js'
+import { ASSEMBLY_LINE_LIMIT, ASSEMBLY_NAME_LIMIT, BOQ_CODE_LIMIT, COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN, DESCRIPTION_LIMIT, PROJECT_NAME_LIMIT, REMARK_LIMIT, RESOURCE_LIMIT, ROW_LIMIT, SHEET_LIMIT, SHEET_NAME_LIMIT, UNIT_LIMIT, NUMERIC_ABSOLUTE_LIMIT } from './constants.js'
 import { APP_FONT_FAMILIES, normalizeBoqCode, parseNumeric } from './normalization.js'
 import { validateProjectRouteIdentities } from './projectRoutes.js'
 import { evaluateArithmeticExpression } from './arithmetic.js'
 import { IMAGE_ATTACHMENT_MAX_BYTES, IMAGE_ATTACHMENT_MAX_DIMENSION } from './imageAttachments.js'
+import { validateReportRemarks } from './reportRemarks.js'
+import { validateReportDescriptions } from './reportDescriptions.js'
+import { RFI_IMAGE_MAX_BYTES, validateRfiDocument, validateRfiDocumentV1, validateRfiDocumentV2, validateRfiDocumentV3, validateRfiDocumentV4, validateRfiDocumentV5, collectRfiImageIds, migrateRfiDocumentV1, migrateRfiDocumentV2, migrateRfiDocumentV3, migrateRfiDocumentV4, migrateRfiDocumentV5 } from './rfiDocument.js'
 
 const own=(object,key)=>Object.prototype.hasOwnProperty.call(object,key)
 function numeric(value,label,errors,nullable=true) { if (nullable && value===null) return; if (typeof value!=='number' || !Number.isFinite(value) || Math.abs(value)>NUMERIC_ABSOLUTE_LIMIT) errors.push(`${label} must be ${nullable?'null or ':''}a finite number within ±${NUMERIC_ABSOLUTE_LIMIT}.`) }
@@ -34,6 +37,8 @@ export function validateWorksheet(data) {
   const errors=[]
   if (!data || typeof data!=='object') return ['Worksheet must be an object.']
    if (data.schemaVersion!==4) errors.push('Worksheet schemaVersion must be 4.')
+    errors.push(...validateReportRemarks(data.reportRemarks))
+    errors.push(...validateReportDescriptions(data.reportDescriptions))
    if (!Array.isArray(data.rows) || data.rows.length>ROW_LIMIT) errors.push(`Worksheet must contain 0–${ROW_LIMIT} rows.`)
   const ids=new Set(); for (const [index,row] of (Array.isArray(data.rows)?data.rows:[]).entries()) errors.push(...validateRow(row,index,ids))
   if (!Array.isArray(data.columnWidths) || data.columnWidths.length!==COLUMN_DEFINITIONS.length || data.columnWidths.some((width)=>!Number.isFinite(width)||width<COLUMN_WIDTH_MIN||width>COLUMN_WIDTH_MAX)) errors.push(`Column widths must contain ${COLUMN_DEFINITIONS.length} values from ${COLUMN_WIDTH_MIN} to ${COLUMN_WIDTH_MAX}.`)
@@ -62,6 +67,26 @@ export function validateProject(project,sheets) {
   if(typeof project.id==='string'&&Array.isArray(project.routeAliases)&&project.routeAliases.includes(project.id))errors.push('Project routeAliases must not contain its internal ID.')
   if(typeof project.routeSlug==='string'&&Array.isArray(project.routeAliases)&&project.routeAliases.includes(project.routeSlug))errors.push('Project routeAliases must not contain its current routeSlug.')
   for (const key of ['createdAt','updatedAt']) if (!Number.isFinite(Date.parse(project[key]))) errors.push(`Project has an invalid ${key} timestamp.`)
+  if (project.unassignedItems!==undefined) {
+    if (!Array.isArray(project.unassignedItems)) errors.push('Project unassignedItems must be an array.')
+    else {
+      const itemIds=new Set()
+      for (const [index,item] of project.unassignedItems.entries()) {
+        const label=`Unassigned item ${index+1}`
+        if (!item || typeof item!=='object' || Array.isArray(item)) { errors.push(`${label} must be an object.`); continue }
+        if (typeof item.id!=='string'||!item.id.trim()||itemIds.has(item.id)) errors.push(`${label} id is missing or duplicated.`)
+        itemIds.add(item.id)
+        if (typeof item.boqCode!=='string'||item.boqCode!==normalizeBoqCode(item.boqCode)||item.boqCode.length>BOQ_CODE_LIMIT) errors.push(`${label} BQ code is invalid.`)
+        if (typeof item.description!=='string'||item.description.length>DESCRIPTION_LIMIT) errors.push(`${label} description is invalid.`)
+        if (typeof item.remark!=='string'||item.remark.length>REMARK_LIMIT) errors.push(`${label} remark is invalid.`)
+        if (!Array.isArray(item.rows)||item.rows.length<1||item.rows.length>ROW_LIMIT) errors.push(`${label} must contain 1–${ROW_LIMIT} resource rows.`)
+        else { const rowIds=new Set(); item.rows.forEach((row,rowIndex)=>{ errors.push(...validateRow(row,rowIndex,rowIds).map((error)=>`${label} resource row ${rowIndex+1}: ${error.replace(/^Row \d+:\s*/, '')}`)); if (row && normalizeBoqCode(row.boqCode)!==item.boqCode) errors.push(`${label} resource row ${rowIndex+1} must use its item's BQ code.`) }) }
+        if (item.attachmentSheetId!==null&&item.attachmentSheetId!==undefined&&(!Array.isArray(sheets)||!sheets.some((sheet)=>sheet.id===item.attachmentSheetId))) errors.push(`${label} attachment worksheet is invalid.`)
+        if (typeof item.attachmentCode!=='string'||item.attachmentCode!==normalizeBoqCode(item.attachmentCode)) errors.push(`${label} attachment code is invalid.`)
+        if (Object.keys(item).some((key)=>!['id','boqCode','description','remark','rows','attachmentSheetId','attachmentCode'].includes(key))) errors.push(`${label} contains an unsupported field.`)
+      }
+    }
+  }
   if (!Array.isArray(sheets)||sheets.length<1||sheets.length>SHEET_LIMIT) errors.push(`Project must contain 1–${SHEET_LIMIT} sheets.`)
   else {
     const names=new Set(); const ids=new Set(); const positions=new Set(); for (const sheet of sheets) { errors.push(...validateSheet(sheet,project.id)); const name=sheet.name?.trim().toLocaleLowerCase(); if (names.has(name)) errors.push(`Duplicate sheet name "${sheet.name}".`); names.add(name); if (ids.has(sheet.id)) errors.push(`Duplicate sheet id "${sheet.id}".`); ids.add(sheet.id); if(positions.has(sheet.position)) errors.push(`Duplicate sheet position ${sheet.position}.`); positions.add(sheet.position) }
@@ -70,7 +95,7 @@ export function validateProject(project,sheets) {
   }
   return errors
 }
-export function validateSettings(settings) { return settings?.id==='app'&&settings.schemaVersion===3&&['system','light','dark','warm'].includes(settings.theme)&&['small','default','large'].includes(settings.fontSize)&&APP_FONT_FAMILIES.includes(settings.fontFamily)&&['compact','comfortable'].includes(settings.density)&&Number.isInteger(settings.quantityDecimals)&&settings.quantityDecimals>=0&&settings.quantityDecimals<=6&&Number.isInteger(settings.costDecimals)&&settings.costDecimals>=0&&settings.costDecimals<=6&&typeof settings.useGrouping==='boolean'&&typeof settings.currencyLabel==='string'&&settings.currencyLabel.length<=12&&typeof settings.defaultDarkMode==='boolean'&&typeof settings.defaultRemarkVisible==='boolean'&&typeof settings.storageNoticeDismissed==='boolean' ? [] : ['Application settings have an invalid schema or field value.'] }
+export function validateSettings(settings) { return settings?.id==='app'&&settings.schemaVersion===3&&['system','light','dark','warm','neon'].includes(settings.theme)&&['small','default','large'].includes(settings.fontSize)&&APP_FONT_FAMILIES.includes(settings.fontFamily)&&['compact','comfortable'].includes(settings.density)&&Number.isInteger(settings.quantityDecimals)&&settings.quantityDecimals>=0&&settings.quantityDecimals<=6&&Number.isInteger(settings.costDecimals)&&settings.costDecimals>=0&&settings.costDecimals<=6&&typeof settings.useGrouping==='boolean'&&typeof settings.currencyLabel==='string'&&settings.currencyLabel.length<=12&&typeof settings.defaultDarkMode==='boolean'&&typeof settings.defaultRemarkVisible==='boolean'&&typeof settings.storageNoticeDismissed==='boolean' ? [] : ['Application settings have an invalid schema or field value.'] }
 export function validateAssemblies(assemblies, projectId) {
   if (!Array.isArray(assemblies)) return ['Assemblies must be an array.']
   const errors=[]; const ids=new Set(); const names=new Set()
@@ -126,12 +151,14 @@ export function validateBackupAttachments(attachments, projects, sheets) {
   return errors
 }
 export function validateProjectBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||backup.schemaVersion!==1) return ['Unsupported project backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||![1,2,3,4,5,6,7].includes(backup.schemaVersion)) return ['Unsupported project backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
-  errors.push(...validateProject(backup.project,backup.sheets)); errors.push(...validateAssemblies(own(backup,'assemblies')?backup.assemblies:[],backup.project?.id)); errors.push(...validateBackupAttachments(backup.attachments,[backup.project],backup.sheets)); return errors
+  errors.push(...validateProject(backup.project,backup.sheets)); errors.push(...validateAssemblies(own(backup,'assemblies')?backup.assemblies:[],backup.project?.id)); errors.push(...validateBackupAttachments(backup.attachments,[backup.project],backup.sheets));
+  if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, [backup.project], backup.schemaVersion))
+  return errors
 }
 export function validateAllProjectsBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||backup.schemaVersion!==1) return ['Unsupported all-projects backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||![1,2,3,4,5,6,7].includes(backup.schemaVersion)) return ['Unsupported all-projects backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
   const projects=backup.projects; const sheets=backup.sheets; const assemblies=own(backup,'assemblies')?backup.assemblies:[]
   if (!Array.isArray(projects)||!Array.isArray(sheets)||!Array.isArray(assemblies)) return errors.concat(['Backup projects, sheets, and assemblies must be arrays.'])
@@ -141,7 +168,52 @@ export function validateAllProjectsBackup(backup) {
   if (assemblies.some((assembly)=>!assembly||!projectIds.has(assembly.projectId))) errors.push('Backup contains an assembly referencing a missing project.')
   if(projects.every((project)=>typeof project?.routeSlug==='string')) errors.push(...validateProjectRouteIdentities(projects))
   for(const assembly of assemblies){if(assembly?.id&&assemblyIds.has(assembly.id))errors.push(`Duplicate assembly id "${assembly.id}" in all-projects backup.`);if(assembly?.id)assemblyIds.add(assembly.id)}
-  errors.push(...validateSettings(backup.settings)); errors.push(...validateBackupAttachments(backup.attachments,projects,sheets)); return errors
+  errors.push(...validateSettings(backup.settings)); errors.push(...validateBackupAttachments(backup.attachments,projects,sheets));
+  if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, projects, backup.schemaVersion))
+  return errors
+}
+
+export function validateRfiBackup(documents, images, projects, backupVersion = 3) {
+  if (!Array.isArray(documents) || !Array.isArray(images)) return ['RFI backup documents and images must be arrays.']
+  const errors = [], projectIds = new Set(projects.map((project) => project?.id)), docProjects = new Set(), imageIds = new Set(), imageById = new Map(), referencedImages = new Set()
+  for (const [index, document] of documents.entries()) {
+    const label = `RFI backup document ${index + 1}`
+    if (docProjects.has(document?.projectId)) errors.push(`${label} duplicates a project document.`)
+    docProjects.add(document?.projectId)
+    if (!projectIds.has(document?.projectId)) errors.push(`${label} references a missing project.`)
+    if (backupVersion < 3 && document?.schemaVersion === 1) errors.push(...validateRfiDocumentV1(document, document?.projectId).map((error) => `${label}: ${error}`))
+    else if (backupVersion === 3 && document?.schemaVersion === 2) errors.push(...validateRfiDocumentV2(document, document?.projectId).map((error) => `${label}: ${error}`))
+    else if (backupVersion === 4 && document?.schemaVersion === 3) errors.push(...validateRfiDocumentV3(document, document?.projectId).map((error) => `${label}: ${error}`))
+    else if (backupVersion === 5 && document?.schemaVersion === 4) errors.push(...validateRfiDocumentV4(document, document?.projectId).map((error) => `${label}: ${error}`))
+    else if (backupVersion === 6 && document?.schemaVersion === 5) errors.push(...validateRfiDocumentV5(document, document?.projectId).map((error) => `${label}: ${error}`))
+    else errors.push(...validateRfiDocument(document, document?.projectId).map((error) => `${label}: ${error}`))
+  }
+  for (const [index, image] of images.entries()) {
+    const label = `RFI backup image ${index + 1}`
+    if (!image || typeof image !== 'object' || Array.isArray(image)) { errors.push(`${label} must be an object.`); continue }
+    if (typeof image.id !== 'string' || !image.id || imageIds.has(image.id)) errors.push(`${label} ID is missing or duplicated.`)
+    imageIds.add(image.id); imageById.set(image.id, image)
+    if (!projectIds.has(image.projectId)) errors.push(`${label} references a missing project.`)
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(image.mimeType)) errors.push(`${label} has an unsupported MIME type.`)
+    if (!Number.isInteger(image.width) || image.width < 1 || image.width > 2400 || !Number.isInteger(image.height) || image.height < 1 || image.height > 2400) errors.push(`${label} dimensions are invalid.`)
+    if (typeof image.data !== 'string' || !image.data.length || image.data.length > Math.ceil(RFI_IMAGE_MAX_BYTES * 4 / 3) + 8 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(image.data)) errors.push(`${label} data is invalid or exceeds the image size limit.`)
+    if (!Number.isFinite(Date.parse(image.createdAt))) errors.push(`${label} createdAt is invalid.`)
+    if (Object.keys(image).some((key) => !['id', 'projectId', 'mimeType', 'width', 'height', 'createdAt', 'data'].includes(key))) errors.push(`${label} contains unsupported fields.`)
+  }
+  for (const document of documents) {
+    const current = backupVersion < 3 && document?.schemaVersion === 1 ? migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(migrateRfiDocumentV2(migrateRfiDocumentV1(document)))))
+      : backupVersion === 3 && document?.schemaVersion === 2 ? migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(migrateRfiDocumentV2(document))))
+        : backupVersion === 4 && document?.schemaVersion === 3 ? migrateRfiDocumentV5(migrateRfiDocumentV4(migrateRfiDocumentV3(document)))
+        : backupVersion === 5 && document?.schemaVersion === 4 ? migrateRfiDocumentV5(migrateRfiDocumentV4(document))
+          : backupVersion === 6 && document?.schemaVersion === 5 ? migrateRfiDocumentV5(document) : document
+    for (const imageId of collectRfiImageIds(current)) {
+    referencedImages.add(imageId)
+    const image = imageById.get(imageId)
+    if (!image || image.projectId !== document.projectId) errors.push(`RFI document ${document.projectId} references a missing or unrelated image.`)
+    }
+  }
+  for (const imageId of imageIds) if (!referencedImages.has(imageId)) errors.push(`RFI backup image ${imageId} is not referenced by a document.`)
+  return errors
 }
 export function validateExcelStagingRows(rows) {
   const errors=[]

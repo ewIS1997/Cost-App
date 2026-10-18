@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { getImageAttachment } from '../../database/repositories.js'
 
-export function BoqImageGallery({ attachments, onPreview, onDeleteRequest, onAddImage, onImageLoad, showImages }) {
+export function BoqImageGallery({ attachments, onPreview, onDeleteRequest, onAddImage, onImageLoad, onImageError, showImages, eager = false, allowAddImage = true }) {
   const signature=attachments.map((attachment)=>attachment.id).join('|')
   const [loadedUrls, setLoadedUrls] = useState({ signature: '', urls: {} })
   const urls=loadedUrls.signature===signature?loadedUrls.urls:{}
@@ -11,15 +11,16 @@ export function BoqImageGallery({ attachments, onPreview, onDeleteRequest, onAdd
     const created = []
     Promise.all(attachments.map(async (attachment) => {
       const record = await getImageAttachment(attachment.id)
-      return record?.blob ? [attachment.id, URL.createObjectURL(record.blob)] : null
+      return record?.blob ? [attachment.id, URL.createObjectURL(record.blob)] : [attachment.id, null]
     })).then((entries) => {
       if (!live) { entries.filter(Boolean).forEach(([, url]) => URL.revokeObjectURL(url)); return }
       const next = Object.fromEntries(entries.filter(Boolean))
-      created.push(...Object.values(next))
+      created.push(...Object.values(next).filter(Boolean))
+      entries.filter((entry) => !entry?.[1]).forEach(([id]) => onImageError?.(id))
       setLoadedUrls({signature,urls:next})
-    }).catch(() => {})
+    }).catch((error) => { if (live) attachments.forEach((attachment) => onImageError?.(attachment.id, error)) })
     return () => { live = false; created.forEach((url) => URL.revokeObjectURL(url)) }
-  }, [attachments,signature])
+  }, [attachments,signature,onImageError])
 
   if (!showImages || !attachments.length) return null
 
@@ -31,10 +32,10 @@ export function BoqImageGallery({ attachments, onPreview, onDeleteRequest, onAdd
             if (event.detail === 0 || touchInput) onPreview(attachment)
           }}
           onDoubleClick={() => onPreview(attachment)}>
-          {urls[attachment.id] ? <img src={urls[attachment.id]} alt={`Detail image ${attachment.position + 1} for ${attachment.boqCode}`} loading="lazy" onLoad={onImageLoad} /> : <span>Loading image…</span>}
+          {urls[attachment.id] ? <img src={urls[attachment.id]} alt={`Detail image ${attachment.position + 1} for ${attachment.boqCode}`} loading={eager ? 'eager' : 'lazy'} onLoad={onImageLoad} onError={() => onImageError?.(attachment.id)} /> : <span className="boq-image-load-error">{loadedUrls.signature === signature ? 'Image unavailable' : 'Loading image…'}</span>}
         </button>
         <button type="button" className="boq-image-delete" title="Delete image" aria-label={`Delete image ${attachment.position + 1} for ${attachment.boqCode}`} onClick={() => onDeleteRequest(attachment)}>×</button>
       </div>)}
-      <button type="button" className="boq-image-add-more" onClick={onAddImage}>＋ Add image</button>
+      {allowAddImage && <button type="button" className="boq-image-add-more" onClick={onAddImage}>＋ Add image</button>}
   </div>
 }

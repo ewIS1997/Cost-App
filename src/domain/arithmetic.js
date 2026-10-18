@@ -47,8 +47,9 @@ export function evaluateArithmeticExpression(input) {
   }
   const product = () => {
     let value = unary()
-    while (peek() === '*' || peek() === '/') {
-      const operator = tokens[cursor++].type
+    while (peek() === '*' || peek() === '/' || peek() === '(') {
+      const operator = peek() === '(' ? '*' : tokens[cursor].type
+      if (operator !== '*' || peek() !== '(') cursor++
       const right = unary()
       if (operator === '/' && right === 0) throw new Error('Cannot divide by zero.')
       value = checked(operator === '*' ? value * right : value / right)

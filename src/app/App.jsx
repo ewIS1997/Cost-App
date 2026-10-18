@@ -12,6 +12,7 @@ import { ReportsPage } from '../pages/ReportsPage.jsx'
 import { SettingsPage } from '../pages/SettingsPage.jsx'
 import { SummaryPage } from '../pages/SummaryPage.jsx'
 import { ResourcesPage } from '../pages/ResourcesPage.jsx'
+import { RfiPage } from '../pages/RfiPage.jsx'
 import { listProjectsWithSheetCounts } from '../database/repositories.js'
 import { canonicalProjectRoutePath, findProjectByRouteSegment } from '../domain/projectRoutes.js'
 
@@ -27,6 +28,7 @@ export function App() {
           <Route path="/projects/:projectRoute/resources" element={<ProjectRoute section="resources"><ResourcesPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/summary" element={<ProjectRoute section="summary"><SummaryPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/reports" element={<ProjectRoute section="reports"><ReportsPage /></ProjectRoute>} />
+          <Route path="/projects/:projectRoute/rfi" element={<ProjectRoute section="rfi"><RfiPage /></ProjectRoute>} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/projects" replace state={{ unknownRoute: true }} />} />
         </Routes>

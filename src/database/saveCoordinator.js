@@ -4,8 +4,17 @@ import { createAsyncWriteQueue } from '../domain/asyncWriteQueue.js'
 // Repository transaction callbacks are injected to keep the database facade acyclic.
 export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp) {
   const pending = new Map()
+  const pendingGroups = new Map()
   const projectWriteQueues = new Map()
   const status = (entry, value, error) => entry.listeners.forEach((listener) => listener(value, error))
+  const getEntry = (sheetId) => {
+    if (!pending.has(sheetId)) pending.set(sheetId, { listeners: new Set(), latest: null, active: null, timer: null, dirty: false })
+    return pending.get(sheetId)
+  }
+  const groupForSheet = (sheetId) => [...pendingGroups.values()].find((group) => group.sheetIds.has(sheetId))
+  const groupStatus = (group, value, error) => {
+    for (const id of group.sheetIds) status(getEntry(id), value, error)
+  }
 
   function enqueueProjectWrite(projectId, write) {
     const queue = projectWriteQueues.get(projectId) ?? createAsyncWriteQueue()
@@ -23,10 +32,7 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
         try {
           await enqueueProjectWrite(pendingSnapshot.projectId, () => saveSheetAndProjectTimestamp(pendingSnapshot))
           entry.dirty = Boolean(entry.latest)
-          if (!entry.dirty) {
-            if (entry.groupPending) entry.savedDuringGroup = true
-            else status(entry, 'Saved')
-          }
+          if (!entry.dirty && !groupForSheet(pendingSnapshot.id)) status(entry, 'Saved')
         } catch (error) {
           if (!entry.latest) entry.latest = pendingSnapshot
           entry.dirty = true
@@ -38,87 +44,139 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
     return entry.active
   }
 
+  async function flushIndividuals(projectId) {
+    while (true) {
+      const entries = [...pending.values()].filter((entry) => entry.projectId === projectId && (entry.dirty || entry.active))
+      await Promise.all(entries.map((entry) => {
+        clearTimeout(entry.timer)
+        return persistLatest(entry)
+      }))
+      if (![...pending.values()].some((entry) => entry.projectId === projectId && (entry.dirty || entry.active))) return
+    }
+  }
+
+  function latestGroupSheets(group) {
+    const snapshots = new Map(group.snapshots)
+    const resolved = new Map()
+    for (const [id, supplier] of group.suppliers) {
+      if (!resolved.has(supplier)) resolved.set(supplier, supplier())
+      const sheet = resolved.get(supplier)?.find((item) => item.id === id)
+      if (!sheet) throw new Error('A worksheet in the grouped save is no longer available.')
+      snapshots.set(id, sheet)
+    }
+    for (const [id, sheet] of group.overrides) snapshots.set(id, sheet)
+    return [...group.sheetIds].map((id) => {
+      const sheet = snapshots.get(id)
+      if (!sheet || sheet.projectId !== group.projectId) throw new Error('A worksheet in the grouped save is no longer available.')
+      return structuredClone(sheet)
+    })
+  }
+
+  function persistGroup(group) {
+    clearTimeout(group.timer)
+    if (group.active) return group.active
+    group.active = (async () => {
+      try {
+        await flushIndividuals(group.projectId)
+        while (true) {
+          const version = group.version
+          const sheets = latestGroupSheets(group)
+          groupStatus(group, 'Saving...')
+          await enqueueProjectWrite(group.projectId, () => saveSheetsAndProjectTimestamp(sheets))
+          if (version !== group.version) continue
+          clearTimeout(group.timer)
+          pendingGroups.delete(group.projectId)
+          for (const id of group.sheetIds) {
+            const entry = getEntry(id)
+            entry.dirty = false
+            status(entry, 'Saved')
+          }
+          return
+        }
+      } catch (error) {
+        groupStatus(group, 'Save failed', error)
+        throw error
+      }
+    })().finally(() => { group.active = null })
+    return group.active
+  }
+
   return {
     subscribe(sheetId, callback) {
-      const entry = pending.get(sheetId) || { listeners: new Set(), latest: null, active: null, timer: null, dirty: false }
+      const entry = getEntry(sheetId)
       entry.listeners.add(callback)
-      pending.set(sheetId, entry)
       return () => entry.listeners.delete(callback)
     },
     schedule(sheet) {
-      const entry = pending.get(sheet.id) || { listeners: new Set(), latest: null, active: null, timer: null, dirty: false }
+      const group = groupForSheet(sheet.id)
+      if (group) {
+        group.overrides.set(sheet.id, structuredClone(sheet))
+        group.version++
+        clearTimeout(group.timer)
+        group.timer = setTimeout(() => persistGroup(group).catch(() => {}), 500)
+        return
+      }
+      const entry = getEntry(sheet.id)
       entry.projectId = sheet.projectId
       entry.latest = structuredClone(sheet)
       entry.dirty = true
       clearTimeout(entry.timer)
       entry.timer = setTimeout(() => persistLatest(entry).catch(() => {}), 500)
-      pending.set(sheet.id, entry)
     },
     async saveNow(sheet) {
-      const entry = pending.get(sheet.id) || { listeners: new Set(), latest: null, active: null, timer: null, dirty: false }
+      const group = groupForSheet(sheet.id)
+      if (group) {
+        group.overrides.set(sheet.id, structuredClone(sheet))
+        group.version++
+        return persistGroup(group)
+      }
+      const entry = getEntry(sheet.id)
       entry.projectId = sheet.projectId
       entry.latest = structuredClone(sheet)
       entry.dirty = true
       clearTimeout(entry.timer)
-      pending.set(sheet.id, entry)
       return persistLatest(entry)
     },
     async saveGroup(sheetsOrSupplier) {
       const initial = typeof sheetsOrSupplier === 'function' ? sheetsOrSupplier() : sheetsOrSupplier
       const projectId = initial[0]?.projectId
       if (!projectId) return
-      const sheetIds = initial.map((sheet) => sheet.id)
-      const entries = sheetIds.map((id) => pending.get(id)).filter(Boolean)
-      entries.forEach((entry) => { entry.groupPending = (entry.groupPending ?? 0) + 1 })
-      try {
-        await this.flushProject(projectId)
-        // Flushing can finish older writes while the store changes; read the supplier again afterward.
-        const latest = typeof sheetsOrSupplier === 'function' ? sheetsOrSupplier() : initial
-        await enqueueProjectWrite(projectId, () => saveSheetsAndProjectTimestamp(latest))
-        for (const sheet of latest) {
-          const entry = pending.get(sheet.id)
-          if (!entry) continue
-          entry.groupPending = Math.max(0, (entry.groupPending ?? 1) - 1)
-          if (!entry.latest && !entry.active) {
-            entry.dirty = false
-            entry.savedDuringGroup = false
-            if (!entry.groupPending) status(entry, 'Saved')
-          }
-        }
-      } catch (error) {
-        for (const sheet of initial) {
-          const entry = pending.get(sheet.id)
-          if (!entry) continue
-          entry.groupPending = Math.max(0, (entry.groupPending ?? 1) - 1)
-          entry.latest = entry.latest ?? structuredClone(sheet)
-          entry.dirty = true
-          status(entry, 'Save failed', error)
-        }
-        throw error
+      if (initial.some((sheet) => sheet.projectId !== projectId) || new Set(initial.map((sheet) => sheet.id)).size !== initial.length) {
+        throw new Error('A grouped save requires distinct worksheets in one project.')
       }
+      const group = pendingGroups.get(projectId) ?? { projectId, sheetIds: new Set(), suppliers: new Map(), snapshots: new Map(), overrides: new Map(), version: 0, active: null, timer: null }
+      for (const sheet of initial) {
+        group.sheetIds.add(sheet.id)
+        group.snapshots.set(sheet.id, structuredClone(sheet))
+        group.overrides.delete(sheet.id)
+        if (typeof sheetsOrSupplier === 'function') group.suppliers.set(sheet.id, sheetsOrSupplier)
+        else group.suppliers.delete(sheet.id)
+      }
+      group.version++
+      pendingGroups.set(projectId, group)
+      return persistGroup(group)
     },
     async retry(sheetId) {
+      const group = groupForSheet(sheetId)
+      if (group) return persistGroup(group)
       const entry = pending.get(sheetId)
       if (!entry?.latest) return
       return persistLatest(entry)
     },
     async flushProject(projectId) {
       while (true) {
-        const entries = [...pending.values()].filter((entry) => entry.projectId === projectId && (entry.dirty || entry.active))
-        await Promise.all(entries.map((entry) => {
-          clearTimeout(entry.timer)
-          return persistLatest(entry)
-        }))
+        await flushIndividuals(projectId)
+        const group = pendingGroups.get(projectId)
+        if (group) await persistGroup(group)
         const queued = projectWriteQueues.get(projectId)
         if (queued) await queued.idle()
-        if (![...pending.values()].some((entry) => entry.projectId === projectId && (entry.dirty || entry.active))) return
+        if (!pendingGroups.has(projectId) && ![...pending.values()].some((entry) => entry.projectId === projectId && (entry.dirty || entry.active))) return
       }
     },
     async flushAll() {
-      await Promise.all([...pending.values()].filter((entry) => entry.dirty || entry.active).map((entry) => {
-        clearTimeout(entry.timer)
-        return persistLatest(entry)
-      }))
+      const projects = new Set([...pending.values()].filter((entry) => entry.dirty || entry.active).map((entry) => entry.projectId))
+      for (const projectId of pendingGroups.keys()) projects.add(projectId)
+      await Promise.all([...projects].map((projectId) => this.flushProject(projectId)))
     },
   }
 }

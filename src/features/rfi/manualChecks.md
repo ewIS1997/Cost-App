@@ -1,0 +1,19 @@
+# RFI page — manual verification
+
+Run offline against the app after the document/backup schema upgrade.
+
+- Confirm the editable table fills the page width with Serial / Technical Discrepancy-Inquiry / Client Response. Check desktop and narrow screens for no horizontal page overflow. Scroll the page and verify the header remains sticky below the app top bar.
+- Enter multiple responses, including multiline text; wait for Saved, reload, export/import and restore workspace. Verify they persist in correct rows and are excluded from autocomplete. Duplicate an inquiry and verify its response starts empty.
+- Drag each shared column boundary and use keyboard arrows. Confirm the adjacent column changes in the opposite direction, total table width remains 100%, bounds are enforced, double-click resets defaults, and widths persist after reopening. Ensure print proportions do not inherit screen widths.
+- Type short/long inquiry and response text. Confirm rows grow to fit content without inner scrollbars; empty rows remain compact. Select text and apply Small/Medium/Large; confirm marks survive reload and print.
+- Paste an Excel rectangular range with HTML formatting and another range supplied as tab/newline text. Verify editable rows/columns, text, supported bold/italic/underline, text sizes and allowed palette marks. Drag the pasted table's corner handle, reload, and confirm its width persists while the outer table remains fitted. Try an oversized range and verify a clear error.
+- Paste ordinary formatted text and multiple screenshots interleaved with text. Check no duplicate image, no network request, preview waits for image preparation, reload preserves images, and word autocomplete still works in prose and table cells.
+- Verify toolbar has preset color/highlight swatches only, with default/clear actions. Old saved colors remain visible.
+- Confirm there are no table creation/row/column controls in the toolbar. Existing pasted Excel tables remain editable and resizable.
+- Right-click an image in the inquiry column and verify the context menu offers alignment, size, move earlier/later, and removal. Confirm right-clicking text does not open the image menu, and the native context menu remains available outside inquiry images.
+- Use keyboard image selection plus Context Menu or Shift+F10 to open the same menu. Navigate and activate actions by keyboard; Escape closes the menu.
+- Change image alignment and size, move it before/after neighboring inquiry content, save/reopen, and confirm order, width and alignment persist in editor/read view and print. Old images with no alignment value display left-aligned.
+- Confirm there is no Add image/file picker control, image width slider, Annotate control/editor, or image move buttons outside the context menu.
+- Drag the corner handle of a screenshot to resize; use keyboard resize too. Verify proportional size and persistence after reload. Previously saved annotation arrows/clouds/etc remain visible and aligned in editor/read mode and print, with no editing tools.
+- Print/Save as PDF in both A4 landscape and A4 portrait with blank and populated responses, a long formatted inquiry, annotated images, and a pasted Excel table. Inspect every page: the title appears only on page one, each page has exactly one three-column table header, continued serials stay associated with their content, and nothing overlaps or clips. Switch orientation and response space while the preview is open; Print must wait for the updated preview. If a block cannot fit, printing must be disabled with a useful error. Browser-generated URL/date/page-number headers are controlled by the print dialog, not the RFI document.
+- Verify Dexie v11→v12 migration, backup schema 1/2/3/4 import and schema 5 round-trip if fixtures are available. Reports Remarks editing and print remain unchanged.

@@ -18,6 +18,12 @@ test('settings validation rejects unsupported font families', () => {
   assert.match(validateSettings({ ...createAppSettings(), fontFamily: 'comic-sans' }).join(' '), /invalid schema or field value/)
 })
 
+test('settings validation accepts Neon and rejects unknown themes', () => {
+  const settings = createAppSettings()
+  assert.deepEqual(validateSettings({ ...settings, theme: 'neon' }), [])
+  assert.match(validateSettings({ ...settings, theme: 'infrared' }).join(' '), /invalid schema or field value/)
+})
+
 test('schema 1 and 2 settings migrate to schema 3 with the Inter default', () => {
   for (const schemaVersion of [1, 2]) {
     const oldSettings = { ...createAppSettings(), schemaVersion, theme: 'dark', fontSize: 'large' }

@@ -1,7 +1,7 @@
 import { COLUMN_DEFINITIONS } from './columns.js'
 
 export const DATABASE_NAME = 'boq-cost-load-react'
-export const DATABASE_SCHEMA_VERSION = 6
+export const DATABASE_SCHEMA_VERSION = 12
 export const ASSEMBLY_NAME_LIMIT = 100
 export const ASSEMBLY_LINE_LIMIT = 10000
 export const ROW_LIMIT = 10000
@@ -15,6 +15,7 @@ export const BOQ_CODE_LIMIT = 100
 export const RESOURCE_LIMIT = 500
 export const UNIT_LIMIT = 100
 export const REMARK_LIMIT = 1000
+export const DESCRIPTION_LIMIT = 1000
 export const NUMERIC_ABSOLUTE_LIMIT = 1e12
 export const JSON_BACKUP_LIMIT = 100 * 1024 * 1024
 export const EXCEL_IMPORT_LIMIT = 25 * 1024 * 1024

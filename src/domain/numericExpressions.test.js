@@ -15,6 +15,10 @@ test('numeric arithmetic stores its result and preserves the source expression f
   assert.deepEqual(validateRow(row), [])
 })
 
+test('numeric rate edits evaluate implicit multiplication', () => {
+  assert.deepEqual(parseNumericEdit('5(30+12)', 'rate'), { value: 210, expression: '5(30+12)' })
+})
+
 test('plain numeric replacement and clearing remove an old expression', () => {
   const row = createBlankRow()
   setNumericEditValue(row, 'rate', parseNumericEdit('12*2', 'rate'))

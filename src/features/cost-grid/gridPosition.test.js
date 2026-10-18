@@ -10,7 +10,7 @@ function memoryStorage() {
   }
 }
 
-test('grid position storage preserves the active cell, range, and scroll coordinates for the matching route', () => {
+test('grid position storage preserves a worksheet position when returning through another route', () => {
   const storage = memoryStorage()
   const key = gridPositionKey('project-1', 'sheet-1')
   const position = {
@@ -27,18 +27,24 @@ test('grid position storage preserves the active cell, range, and scroll coordin
   writeGridPosition(storage, key, position)
 
   assert.equal(key, 'cost-grid-position-v1:project-1:sheet-1')
-  assert.deepEqual(readGridPosition(storage, key, position.url), {
+  assert.deepEqual(readGridPosition(storage, key), {
     url: position.url,
     ...position.selection,
     scrollTop: 412,
     scrollLeft: 155,
   })
-  assert.equal(readGridPosition(storage, key, '/projects/project-1/summary'), null)
+  assert.deepEqual(readGridPosition(storage, key), {
+    url: position.url,
+    ...position.selection,
+    scrollTop: 412,
+    scrollLeft: 155,
+  })
+  assert.equal(readGridPosition(storage, gridPositionKey('project-1', 'sheet-2')), null)
 })
 
 test('position reads safely reject malformed storage and writes tolerate unavailable storage', () => {
   const brokenStorage = { getItem: () => '{', setItem: () => { throw new Error('storage full') } }
-  assert.equal(readGridPosition(brokenStorage, 'key', '/cost-load'), null)
+  assert.equal(readGridPosition(brokenStorage, 'key'), null)
   assert.doesNotThrow(() => writeGridPosition(brokenStorage, 'key', {
     url: '/cost-load', selection: { active: { rowId: 'r', columnKey: 'resource' } }, scrollTop: 0, scrollLeft: 0,
   }))

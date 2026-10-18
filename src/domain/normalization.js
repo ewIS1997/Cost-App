@@ -27,7 +27,7 @@ export function createId() {
 }
 export const createBlankRow = () => ({ id:createId(), boqCode:'', resource:'', cqbi:null, unit:'', cr:null, rate:null, override:null, boqQty:null, remark:'' })
 export function createBlankWorksheet(defaultRemarkVisible = false) {
-  return { schemaVersion:4, rows:[], columnWidths:[...DEFAULT_COLUMN_WIDTHS], filters:Object.fromEntries(['boqCode','resource','cqbi','unit','cr','rate','cost','override','usedCost','boqQty','totalCost','remark'].map((key)=>[key,{...DEFAULT_FILTER}])), sort:null, hiddenColumnKeys:defaultRemarkVisible?[]:['remark'] }
+  return { schemaVersion:4, rows:[], reportRemarks:{}, reportDescriptions:{}, columnWidths:[...DEFAULT_COLUMN_WIDTHS], filters:Object.fromEntries(['boqCode','resource','cqbi','unit','cr','rate','cost','override','usedCost','boqQty','totalCost','remark'].map((key)=>[key,{...DEFAULT_FILTER}])), sort:null, hiddenColumnKeys:defaultRemarkVisible?[]:['remark'] }
 }
 export function createSheetRecord(projectId, name, position, timestamp = new Date().toISOString(), defaultRemarkVisible = false) {
   return { id:createId(), projectId, name:normalizeText(name), position, data:createBlankWorksheet(defaultRemarkVisible), createdAt:timestamp, updatedAt:timestamp }

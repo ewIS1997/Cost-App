@@ -4,11 +4,14 @@ export function gridPositionKey(projectId, sheetId) {
   return `${GRID_POSITION_PREFIX}:${projectId}:${sheetId}`
 }
 
-export function readGridPosition(storage, key, url) {
-  if (!storage || !key || !url) return null
+export function readGridPosition(storage, key) {
+  if (!storage || !key) return null
   try {
     const value = JSON.parse(storage.getItem(key) || 'null')
-    return value?.url === url ? value : null
+    // The key already scopes the record to one project and worksheet. The full
+    // browser URL can change while navigating away and back (including hash
+    // router details), so it must not invalidate that worksheet's position.
+    return value && typeof value === 'object' ? value : null
   } catch {
     return null
   }

@@ -14,13 +14,12 @@ const links = [
 export function AppLayout({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|resources|summary|reports)$/.test(location.pathname)
+  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|resources|summary|reports|rfi)$/.test(location.pathname)
   const { project, saveStatus, retryFailedSaves } = useWorkspaceStore()
   const preferences=useUiStore((state)=>state.preferences)
   const fontFamily=preferences?.fontFamily??'inter'
   const [settings, setSettings] = useState(null)
   const previousHashRef = useRef(window.location.hash)
-  const restoringHashRef = useRef(false)
   useEffect(() => { previousHashRef.current = window.location.hash }, [location.pathname, location.search, location.hash])
   useEffect(() => { readSettings().then((value)=>{setSettings(value);useUiStore.getState().setPreferences(value)}).catch((error) => notify(`Browser storage is unavailable: ${error.message}`, 'error')) }, [])
   useEffect(()=>{const refresh=()=>readSettings().then((value)=>{setSettings(value);useUiStore.getState().setPreferences(value)}).catch((error)=>notify(`Could not refresh preferences: ${error.message}`,'error'));window.addEventListener('boq-settings-updated',refresh);return()=>window.removeEventListener('boq-settings-updated',refresh)},[])
@@ -36,40 +35,37 @@ export function AppLayout({ children }) {
       if(url.origin!==window.location.origin||url.hash===window.location.hash)return
       event.preventDefault()
       useWorkspaceStore.getState().guardNavigation().then(()=>navigate(url.hash.slice(1)||'/projects')).catch((error)=>notify(error.message,'error'))
-    }
-    const onExternalNavigation=(event)=>{
-      if(restoringHashRef.current)return
-      const target=window.location.hash
-      const previous=previousHashRef.current
-      if(target===previous)return
-      const leavingCostLoad=previous.includes('/cost-load')&&target!==previous
-      if(!leavingCostLoad||!useWorkspaceStore.getState().navigationGuard){previousHashRef.current=target;return}
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      restoringHashRef.current=true
-      window.history.pushState(null,'',`${window.location.pathname}${window.location.search}${previous}`)
-      restoringHashRef.current=false
-      useWorkspaceStore.getState().guardNavigation().then(()=>{
-        previousHashRef.current=target
-        navigate(target.slice(1)||'/projects',{replace:true})
-      }).catch((error)=>{
-        navigate(previous.slice(1)||'/projects',{replace:true})
-        notify(error.message,'error')
-      })
-    }
-    document.addEventListener('click',handler,true)
-    window.addEventListener('popstate',onExternalNavigation,true)
-    window.addEventListener('hashchange',onExternalNavigation,true)
-    return()=>{document.removeEventListener('click',handler,true);window.removeEventListener('popstate',onExternalNavigation,true);window.removeEventListener('hashchange',onExternalNavigation,true)}
+     }
+      const onHashChange=(event)=>{
+        const target=event.newURL?new URL(event.newURL,window.location.href).hash:window.location.hash
+        const previous=event.oldURL?new URL(event.oldURL,window.location.href).hash:previousHashRef.current
+        if(target===previous)return
+        if(!useWorkspaceStore.getState().navigationGuard){previousHashRef.current=target;return}
+        // HashRouter also listens to hashchange; resume its navigation only
+        // after the active page has committed and flushed its current edit.
+        event.stopImmediatePropagation()
+        useWorkspaceStore.getState().guardNavigation().then(()=>{
+          previousHashRef.current=target
+          navigate(target.slice(1)||'/projects',{replace:true})
+        }).catch((error)=>{
+          previousHashRef.current=previous
+          navigate(previous.slice(1)||'/projects',{replace:true})
+         notify(error.message,'error')
+       })
+      }
+      document.addEventListener('click',handler,true)
+      window.addEventListener('hashchange',onHashChange,true)
+      return()=>{document.removeEventListener('click',handler,true);window.removeEventListener('hashchange',onHashChange,true)}
   },[navigate])
   const dismissStorageNotice = async () => { try { const next = { ...settings, storageNoticeDismissed: true }; await writeSettings(next); setSettings(next);useUiStore.getState().setPreferences(next) } catch (error) { notify(`Could not save notice preference: ${error.message}`, 'error') } }
   // Explicit app-wide dark mode must also cover projects that were previously
   // saved in light mode. A project's own dark mode remains available otherwise.
   const warm=preferences?.theme==='warm'
+  const neon=preferences?.theme==='neon'
   const dark=resolveDarkTheme(preferences?.theme,project?.darkMode,systemDark)
 
   return (
-    <div className={`app-shell${dark?' theme-dark':''}${warm?' theme-warm':''} font-${preferences?.fontSize??'default'} density-${preferences?.density??'comfortable'}`} style={{'--app-font-scale':preferences?.fontSize==='small' ? 0.92 : preferences?.fontSize==='large' ? 1.08 : 1}}>
+    <div className={`app-shell${dark?' theme-dark':''}${warm?' theme-warm':''}${neon?' theme-neon':''} font-${preferences?.fontSize??'default'} density-${preferences?.density??'comfortable'}`} style={{'--app-font-scale':preferences?.fontSize==='small' ? 0.92 : preferences?.fontSize==='large' ? 1.08 : 1}}>
       <header className="app-topbar">
         <a className="brand" href="#/projects" aria-label="BOQ Cost Load home">
           <span className="brand-mark">B</span>
@@ -87,6 +83,7 @@ export function AppLayout({ children }) {
           <NavLink to={projectRoutePath(project, 'resources')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Resources</NavLink>
           <NavLink to={projectRoutePath(project, 'summary')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Summary</NavLink>
           <NavLink to={projectRoutePath(project, 'reports')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Reports</NavLink>
+          <NavLink to={projectRoutePath(project, 'rfi')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>RFIs</NavLink>
         </nav>}
         <span className="topbar-label">{project ? project.name : 'PROJECT WORKSPACE'}</span>
         <span className="connection-state"><i /> {project ? saveStatus : 'Local workspace'}{project&&saveStatus==='Save failed'&&<button type="button" onClick={()=>retryFailedSaves().catch((error)=>notify(`Retry failed: ${error.message}`,'error'))}>Retry</button>}</span>

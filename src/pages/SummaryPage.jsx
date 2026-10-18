@@ -13,7 +13,7 @@ export function SummaryPage() {
   const preferences = useUiStore((state) => state.preferences)
   if (!project) return <div className="placeholder-panel">Loading workspace...</div>
 
-  const summary = summarizeProject(sheets)
+  const summary = summarizeProject(sheets, project.unassignedItems ?? [])
   const money = (value) => {
     const formatted = formatNumber(value, { decimals: preferences?.costDecimals, useGrouping: preferences?.useGrouping }) || '0'
     return preferences?.currencyLabel ? `${formatted} ${preferences.currencyLabel}` : formatted
@@ -43,13 +43,13 @@ export function SummaryPage() {
     </section>
 
     {summary.rowCount === 0 ? <div className="summary-empty"><h2>No estimate lines yet</h2><p>Add resource lines in Cost Load or import a BOQ workbook to see project totals here.</p><Link className="primary-button" to={projectRoutePath(project)}>Go to Cost Load</Link></div> : <section className="summary-sheets" aria-label="Estimate breakdown by sheet">
-      {summary.sheets.map((sheet) => <article className="summary-sheet" key={sheet.id}>
+      {[...summary.sheets, ...(summary.unassigned?.rowCount ? [summary.unassigned] : [])].map((sheet) => <article className="summary-sheet" key={sheet.id}>
         <header className="summary-sheet-heading">
           <div><h2>{sheet.name}</h2><p>{sheet.rowCount.toLocaleString()} resource {sheet.rowCount === 1 ? 'line' : 'lines'} · {sheet.incompleteCount.toLocaleString()} incomplete · {sheet.overriddenCount.toLocaleString()} overridden</p></div>
-          <div className="summary-sheet-total"><small>Sheet total</small><strong>{money(sheet.total)}</strong><button type="button" onClick={async () => {
+          <div className="summary-sheet-total"><small>{sheet.id === 'unassigned' ? 'Unassigned total' : 'Sheet total'}</small><strong>{money(sheet.total)}</strong>{sheet.id !== 'unassigned' && <button type="button" onClick={async () => {
             try { await useWorkspaceStore.getState().activateSheet(sheet.id); navigate(projectRoutePath(project)) }
             catch (error) { notify(error.message, 'error') }
-          }}>Open sheet</button></div>
+          }}>Open sheet</button>}</div>
         </header>
         <div className="summary-table-scroll"><table className="summary-table">
           <thead><tr><th scope="col">BOQ code</th><th scope="col">Resource lines</th><th scope="col">Incomplete</th><th scope="col">Calculated total</th></tr></thead>

@@ -11,6 +11,14 @@ test('evaluates arithmetic with precedence, parentheses, unary signs, and decima
   assert.equal(evaluateArithmeticExpression('1,200 / 3').value, 400)
 })
 
+test('supports implicit multiplication before parenthesized expressions', () => {
+  assert.equal(evaluateArithmeticExpression('5(30+12)').value, 210)
+  assert.equal(evaluateArithmeticExpression('5 (30 + 12)').value, 210)
+  assert.equal(evaluateArithmeticExpression('(2+3)(4+1)').value, 25)
+  assert.equal(evaluateArithmeticExpression('2+5(3+1)').value, 22)
+  assert.ok(evaluateArithmeticExpression('2 3').error)
+})
+
 test('accepts ordinary numbers and blank input', () => {
   assert.equal(evaluateArithmeticExpression('250.75').value, 250.75)
   assert.deepEqual(evaluateArithmeticExpression('  '), { value: null, error: null })
