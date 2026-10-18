@@ -15,7 +15,9 @@ const inFlight = new Map()
  * - a thrown error with `remarkSaved` false: nothing persisted, retry the draft.
  */
 export function saveReportsRemarkWithLearning(options) {
-  const key = `${options.sheetId}:${options.boqCode}`
+  const key = options.sourceItemId
+    ? `${options.sheetId}:import:${options.sourceItemId}`
+    : `${options.sheetId}:${options.boqCode}`
   const pending = inFlight.get(key)
   if (pending) return pending
   const run = runSave(options).finally(() => { if (inFlight.get(key) === run) inFlight.delete(key) })
@@ -23,7 +25,7 @@ export function saveReportsRemarkWithLearning(options) {
   return run
 }
 
-async function runSave({ projectId, sheetId, boqCode, previousText, nextText, validateTarget, mutateSheet, flushProject }) {
+async function runSave({ projectId, sheetId, boqCode, sourceItemId, previousText, nextText, validateTarget, mutateSheet, flushProject }) {
   const text = normalizeReportRemark(nextText)
   const previous = normalizeReportRemark(previousText)
   if (text.length > REMARK_LIMIT) throw new Error(`Remark must be ${REMARK_LIMIT} characters or fewer.`)
@@ -31,8 +33,8 @@ async function runSave({ projectId, sheetId, boqCode, previousText, nextText, va
   if (validateTarget?.() === false) throw new Error('The Reports Remark item is no longer available. Refresh the report and try again.')
   // Resolve any earlier pending event for this target before a different text
   // replaces it, so a persisted earlier remark still learns exactly once.
-  await settleTargetRemarkLearningEvents({ sheetId, boqCode, nextText: text })
-  const eventId = await stageRemarkLearningEvent({ projectId, sheetId, boqCode, previousText: previous, text })
+  await settleTargetRemarkLearningEvents({ sheetId, boqCode, sourceItemId, nextText: text })
+  const eventId = await stageRemarkLearningEvent({ projectId, sheetId, boqCode, sourceItemId, previousText: previous, text })
   try {
     // Re-check stable identity immediately before the mutation.
     if (validateTarget?.() === false) throw new Error('The Reports Remark item is no longer available. Refresh the report and try again.')

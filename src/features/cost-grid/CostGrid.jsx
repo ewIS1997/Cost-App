@@ -158,6 +158,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       if (key === 'c') {
         const rows = sheet.data.rows.filter((row) => normalizeBoqCode(row.boqCode) === code)
         if (!rows.length) { notify(`No resources found for BOQ ${code}.`, 'warning'); return }
+        if (new Set(rows.map((row) => row.sourceItemId ?? 'legacy')).size > 1) { notify(`BOQ ${code} identifies multiple imported items. Resource copy is unavailable for this ambiguous code.`, 'warning'); return }
         resourceClipboardRef.current = { sourceCode: code, rows: rows.map((row) => ({
           resource: row.resource, cqbi: row.cqbi, unit: row.unit, cr: row.cr, rate: row.rate,
           override: row.override, boqQty: row.boqQty, remark: row.remark,
@@ -172,6 +173,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
         mutateSheet(sheet.id, (draft) => {
           const destinationRows = draft.rows.filter((row) => normalizeBoqCode(row.boqCode) === code)
           if (!destinationRows.length) throw new Error(`Destination BOQ ${code} is no longer available.`)
+          if (new Set(destinationRows.map((row) => row.sourceItemId ?? 'legacy')).size > 1) throw new Error(`BOQ ${code} identifies multiple imported items. Resource replacement is unavailable for this ambiguous code.`)
           const insertionIndex = draft.rows.findIndex((row) => normalizeBoqCode(row.boqCode) === code)
           draft.rows = draft.rows.filter((row) => normalizeBoqCode(row.boqCode) !== code)
           const replacements = copyResourcesToBoq(copied.rows, destinationRows, code, createId, { preserveDestinationCqbi: key === 'p' })
@@ -967,7 +969,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       rowClipboardRef.current = { rows: selectedRows.map((row) => ({ ...row })) }
       event.clipboardData.setData('text/plain', serializeClipboardMatrix(matrix))
       const ids = new Set(selectedRows.map((row) => row.id))
-      mutateSheet(sheet.id, (draft) => { draft.rows = draft.rows.filter((row) => !ids.has(row.id)) })
+      useWorkspaceStore.getState().deleteRows(sheet.id, [...ids])
       setSelectedRowIds([])
       setRowSelectionAnchorId(null)
       setActiveSelectedRowId(null)
@@ -984,7 +986,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
     cellClipboardRef.current = matrix
     event.clipboardData.setData('text/plain', serializeClipboardMatrix(matrix))
     clearSelectedCells()
-  }, [selectedRowIds.length, selectedRowIdSet, rowModel, columns, mutateSheet, sheet.id, getCellClipboardMatrix, clearSelectedCells])
+  }, [selectedRowIds.length, selectedRowIdSet, rowModel, columns, sheet.id, getCellClipboardMatrix, clearSelectedCells])
 
   const onGridPaste = useCallback((event) => {
     const target=event.target
@@ -1277,6 +1279,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       if (contextRow) {
       row.boqCode = normalizeBoqCode(contextRow?.original.boqCode)
         row.boqQty = contextRow.original.boqQty
+        if (contextRow.original.sourceItemId) row.sourceItemId = contextRow.original.sourceItemId
       }
     }
     const originalIndex = afterActive ? sheet.data.rows.findIndex((item) => item.id === active?.rowId) : -1
@@ -1312,6 +1315,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
     }
     row.boqCode = normalizeBoqCode(contextRow?.original.boqCode)
     row.boqQty = contextRow?.original.boqQty ?? null
+    if (contextRow?.original.sourceItemId) row.sourceItemId = contextRow.original.sourceItemId
     const originalIndex = sheet.data.rows.findIndex((item) => item.id === active.rowId)
     if (originalIndex < 0) { notify('The selected row is no longer available.', 'warning'); return }
     let clearedSort = false
@@ -1338,18 +1342,14 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       ?? [...rowModel.slice(0, Math.max(0, firstVisibleIndex))].reverse().find((row) => !deleting.has(row.id))?.id
       ?? null
     try {
-      mutateSheet(sheet.id, (draft) => {
-        const beforeCount = draft.rows.length
-        draft.rows = draft.rows.filter((item) => !deleting.has(item.id))
-        if (draft.rows.length === beforeCount) throw new Error('The selected rows are no longer available.')
-      })
+      useWorkspaceStore.getState().deleteRows(sheet.id, idsToDelete)
       setSelectedRowIds([])
       setRowSelectionAnchorId(null)
       setActiveSelectedRowId(null)
       setFocusAfterInsertId(nextVisibleRowId)
       window.requestAnimationFrame(() => gridRef.current?.focus())
     } catch (reason) { notify(reason.message, 'error') }
-  }, [selectedRowIds, active, rowModel, sheet.data.rows.length, sheet.id, mutateSheet])
+  }, [selectedRowIds, active, rowModel, sheet.data.rows.length, sheet.id])
 
   const addRow = useCallback(() => insertRow(false), [insertRow])
   const insertBelow = useCallback(() => insertRow(true), [insertRow])

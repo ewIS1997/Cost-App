@@ -1,13 +1,13 @@
 /** Persisted records below describe storage and backup boundaries, not display projections. */
-/** @typedef {{ id: string, boqCode: string, resource: string, cqbi: number|null, unit: string, cr: number|null, rate: number|null, override: number|null, boqQty: number|null, remark: string, expressions?: Object<string,string> }} CostRow */
+/** @typedef {{ id: string, boqCode: string, resource: string, cqbi: number|null, unit: string, cr: number|null, rate: number|null, override: number|null, boqQty: number|null, remark: string, sourceItemId?: string, expressions?: Object<string,string> }} CostRow */
 /** Numeric expressions retain source text beside evaluated inputs. Zero is an input, not a missing (null) value. cost, usedCost and totalCost are derived, never persisted. */
 /** @typedef {{ search: string, condition: string, conditionValue: string, conditionValue2: string, selected: string[]|null }} ColumnFilter */
 /** reportRemarks and reportDescriptions contain independent summary-report text keyed by normalized BQ code; row-level CostRow.remark remains separate. */
 /** UnassignedReportItem holds a BQ item and its Cost Load resource rows until the item is assigned to a real worksheet. attachmentSheetId/code retain existing image ownership during that period. */
-/** @typedef {{ id:string, boqCode:string, description:string, remark:string, rows:CostRow[], attachmentSheetId:string|null, attachmentCode:string }} UnassignedReportItem */
-/** @typedef {{ schemaVersion: 4, rows: CostRow[], reportRemarks?: Object<string,string>, reportDescriptions?: Object<string,string>, columnWidths: number[], filters: Object<string,ColumnFilter>, sort: {col:number,direction:'asc'|'desc'}|null, hiddenColumnKeys: string[] }} WorksheetData */
+/** @typedef {{ id:string, boqCode:string, description:string, remark:string, rows:CostRow[], attachmentSheetId:string|null, attachmentCode:string, sourceItemId?: string }} UnassignedReportItem */
+/** @typedef {{ schemaVersion: 4, rows: CostRow[], reportRemarks?: Object<string,string>, reportDescriptions?: Object<string,string>, reportItemText?: Object<string,{description:string,remark:string}>, columnWidths: number[], filters: Object<string,ColumnFilter>, sort: {col:number,direction:'asc'|'desc'}|null, hiddenColumnKeys: string[] }} WorksheetData */
 /** @typedef {{ id:string, projectId:string, name:string, position:number, data:WorksheetData, createdAt:string, updatedAt:string }} SheetRecord */
-/** @typedef {{ id:string, name:string, activeSheetId:string, darkMode:boolean, unassignedItems?:UnassignedReportItem[], routeSlug?:string, routeAliases?:string[], createdAt:string, updatedAt:string }} ProjectRecord */
+/** @typedef {{ id:string, name:string, activeSheetId:string, darkMode:boolean, unassignedItems?:UnassignedReportItem[], routeSlug?:string, routeAliases?:string[], pricingFactor?:number, createdAt:string, updatedAt:string }} ProjectRecord */
 /** @typedef {{ id:string, projectId:string, name:string, sourceSheetName:string, sourceBoqCode:string, rows:Omit<CostRow,'id'|'boqCode'>[], createdAt:string, updatedAt:string }} AssemblyRecord */
 /** @typedef {{ id:string, projectId:string, sheetId:string, boqCode:string, originCode?:string, itemRowIds?:string[], position:number, mimeType:string, width:number, height:number, createdAt:string }} AttachmentRecord */
 /** @typedef {{ id:string, projectId:string, sheetId:string, blob:Blob }} AttachmentBlobRecord */

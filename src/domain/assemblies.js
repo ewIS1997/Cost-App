@@ -12,6 +12,7 @@ export function createAssemblySnapshot({ projectId, name, sourceSheetName, sourc
   const code = normalizeBoqCode(sourceBoqCode)
   if (!code) throw new Error('A BOQ item with a code is required to create an assembly.')
   if (!Array.isArray(sourceRows) || !sourceRows.length) throw new Error('The selected BOQ item has no resource rows to save.')
+  if (new Set(sourceRows.map((row) => row.sourceItemId ?? 'legacy')).size > 1) throw new Error(`BOQ ${code} identifies multiple items. Save an assembly only after the item can be selected unambiguously.`)
   return {
     id, projectId, name: normalizedName, sourceSheetName: normalizeText(sourceSheetName), sourceBoqCode: code,
     rows: sourceRows.map((row) => Object.fromEntries(RESOURCE_FIELDS.map((key) => [key, row[key]]))),
@@ -53,6 +54,7 @@ export function applyAssemblyToSheet({ sheet, assembly, destinationCode, mode = 
   const rows = sheet.data.rows
   const destinationRows = rows.filter((row) => normalizeBoqCode(row.boqCode) === code)
   if (!destinationRows.length) throw new Error(`Destination BOQ ${code} is no longer available on ${sheet.name}.`)
+  if (new Set(destinationRows.map((row) => row.sourceItemId ?? 'legacy')).size > 1) throw new Error(`BOQ ${code} identifies multiple items on ${sheet.name}; assembly application is unavailable for this ambiguous code.`)
   if (rateMode === 'current') {
     const missing = assembly.rows.filter((row) => !currentRates.has(getProjectResourceKey(row.resource, row.unit)))
     if (missing.length) throw new Error(`Current rates are unavailable for: ${missing.map((row) => row.resource || '(unnamed resource)').join(', ')}.`)

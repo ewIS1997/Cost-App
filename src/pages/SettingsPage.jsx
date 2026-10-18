@@ -79,7 +79,7 @@ export function SettingsPage() {
       await settingsWriteQueue.current.idle()
       if (failedSettingsWrite.current) throw new Error(`A preference change could not be saved: ${failedSettingsWrite.current.message}`)
       const snapshot = await exportAllProjectsSnapshot()
-      const backup = { backupType: 'boq-cost-load-all-projects', schemaVersion: 7, exportedAt: new Date().toISOString(), ...snapshot }
+      const backup = { backupType: 'boq-cost-load-all-projects', schemaVersion: 8, exportedAt: new Date().toISOString(), ...snapshot }
       const json = serializeBackupWithinLimit(backup, JSON_BACKUP_LIMIT)
       const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }))
       const link = document.createElement('a')

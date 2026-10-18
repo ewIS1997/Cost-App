@@ -1,5 +1,6 @@
 import { getRowDerivedValues } from './calculations.js'
 import { normalizeBoqCode } from './normalization.js'
+import { unassignedItemKey } from './boqItemIdentity.js'
 
 export const isPopulatedProjectRow = (row) => Boolean(
   normalizeBoqCode(row.boqCode)
@@ -29,8 +30,9 @@ export function summarizeProject(sheets = [], unassignedItems = []) {
       if (!isPopulatedProjectRow(row)) continue
       const values = getRowDerivedValues(row)
       const code = normalizeBoqCode(row.boqCode) || ''
-      if (!groups.has(code)) groups.set(code, { code, rowCount: 0, total: 0, missingCostCount: 0, missingQuantityCount: 0, incompleteCount: 0 })
-      const group = groups.get(code)
+      const identity = row.sourceItemId ? `import:${row.sourceItemId}` : `legacy:${sheet.id}:${code}`
+      if (!groups.has(identity)) groups.set(identity, { id: identity, sourceItemId: row.sourceItemId ?? null, code, rowCount: 0, total: 0, missingCostCount: 0, missingQuantityCount: 0, incompleteCount: 0 })
+      const group = groups.get(identity)
       const hasCost = values.usedCost !== null
       const hasQuantity = values.boqQty !== null
       const hasTotal = values.totalCost !== null
@@ -60,8 +62,9 @@ export function summarizeProject(sheets = [], unassignedItems = []) {
   for (const item of unassignedItems) {
     if (!item?.rows?.length) continue
     const code = normalizeBoqCode(item.boqCode)
-    if (!unassignedGroups.has(code)) unassignedGroups.set(code, { code, rowCount: 0, total: 0, missingCostCount: 0, missingQuantityCount: 0, incompleteCount: 0 })
-    const group = unassignedGroups.get(code)
+    const identity = unassignedItemKey(item)
+    if (!unassignedGroups.has(identity)) unassignedGroups.set(identity, { id: identity, sourceItemId: item.sourceItemId ?? null, code, rowCount: 0, total: 0, missingCostCount: 0, missingQuantityCount: 0, incompleteCount: 0 })
+    const group = unassignedGroups.get(identity)
     for (const row of item.rows) {
       if (!isPopulatedProjectRow(row)) continue
       const values = getRowDerivedValues(row), hasCost = values.usedCost !== null, hasQuantity = values.boqQty !== null, hasTotal = values.totalCost !== null

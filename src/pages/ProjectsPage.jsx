@@ -39,7 +39,7 @@ export function ProjectsPage() {
     try {
       const snapshot = await exportProjectSnapshot(project.id)
       if (!snapshot) throw new Error('Project no longer exists.')
-      const backup = { backupType: 'boq-cost-load-project', schemaVersion: 7, exportedAt: new Date().toISOString(), ...snapshot }
+      const backup = { backupType: 'boq-cost-load-project', schemaVersion: 8, exportedAt: new Date().toISOString(), ...snapshot }
       const url = URL.createObjectURL(new Blob([serializeBackupWithinLimit(backup, JSON_BACKUP_LIMIT)], { type: 'application/json' }))
       const link = document.createElement('a'); link.href = url; link.download = `${safeFilename(project.name)}.json`; link.click(); URL.revokeObjectURL(url)
       notify(`Exported ${project.name}.`)

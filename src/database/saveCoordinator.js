@@ -2,7 +2,7 @@ import { createAsyncWriteQueue } from '../domain/asyncWriteQueue.js'
 
 // A coordinator owns pending snapshots per sheet and serialized writes per project.
 // Repository transaction callbacks are injected to keep the database facade acyclic.
-export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp) {
+export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp, combineDeletionIntents) {
   const pending = new Map()
   const pendingGroups = new Map()
   const projectWriteQueues = new Map()
@@ -30,11 +30,12 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
         entry.latest = null
         status(entry, 'Saving...')
         try {
-          await enqueueProjectWrite(pendingSnapshot.projectId, () => saveSheetAndProjectTimestamp(pendingSnapshot))
+          await enqueueProjectWrite(pendingSnapshot.sheet.projectId, () => saveSheetAndProjectTimestamp(pendingSnapshot.sheet, undefined, pendingSnapshot.intent))
           entry.dirty = Boolean(entry.latest)
-          if (!entry.dirty && !groupForSheet(pendingSnapshot.id)) status(entry, 'Saved')
+          if (!entry.dirty && !groupForSheet(pendingSnapshot.sheet.id)) status(entry, 'Saved')
         } catch (error) {
           if (!entry.latest) entry.latest = pendingSnapshot
+          else if (!entry.latest.intent) entry.latest.intent = pendingSnapshot.intent
           entry.dirty = true
           status(entry, 'Save failed', error)
           throw error
@@ -82,7 +83,7 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
           const version = group.version
           const sheets = latestGroupSheets(group)
           groupStatus(group, 'Saving...')
-          await enqueueProjectWrite(group.projectId, () => saveSheetsAndProjectTimestamp(sheets))
+          await enqueueProjectWrite(group.projectId, () => saveSheetsAndProjectTimestamp(sheets, undefined, group.intents))
           if (version !== group.version) continue
           clearTimeout(group.timer)
           pendingGroups.delete(group.projectId)
@@ -107,10 +108,11 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
       entry.listeners.add(callback)
       return () => entry.listeners.delete(callback)
     },
-    schedule(sheet) {
+    schedule(sheet, intent) {
       const group = groupForSheet(sheet.id)
       if (group) {
         group.overrides.set(sheet.id, structuredClone(sheet))
+        if (intent) group.intents.set(sheet.id, group.intents.has(sheet.id) ? combineDeletionIntents(group.intents.get(sheet.id), intent) : intent)
         group.version++
         clearTimeout(group.timer)
         group.timer = setTimeout(() => persistGroup(group).catch(() => {}), 500)
@@ -118,21 +120,22 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
       }
       const entry = getEntry(sheet.id)
       entry.projectId = sheet.projectId
-      entry.latest = structuredClone(sheet)
+      entry.latest = { sheet: structuredClone(sheet), intent: intent && entry.latest?.intent ? combineDeletionIntents(entry.latest.intent, intent) : intent ?? entry.latest?.intent }
       entry.dirty = true
       clearTimeout(entry.timer)
       entry.timer = setTimeout(() => persistLatest(entry).catch(() => {}), 500)
     },
-    async saveNow(sheet) {
+    async saveNow(sheet, intent) {
       const group = groupForSheet(sheet.id)
       if (group) {
         group.overrides.set(sheet.id, structuredClone(sheet))
+        if (intent) group.intents.set(sheet.id, group.intents.has(sheet.id) ? combineDeletionIntents(group.intents.get(sheet.id), intent) : intent)
         group.version++
         return persistGroup(group)
       }
       const entry = getEntry(sheet.id)
       entry.projectId = sheet.projectId
-      entry.latest = structuredClone(sheet)
+      entry.latest = { sheet: structuredClone(sheet), intent: intent && entry.latest?.intent ? combineDeletionIntents(entry.latest.intent, intent) : intent ?? entry.latest?.intent }
       entry.dirty = true
       clearTimeout(entry.timer)
       return persistLatest(entry)
@@ -144,7 +147,7 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
       if (initial.some((sheet) => sheet.projectId !== projectId) || new Set(initial.map((sheet) => sheet.id)).size !== initial.length) {
         throw new Error('A grouped save requires distinct worksheets in one project.')
       }
-      const group = pendingGroups.get(projectId) ?? { projectId, sheetIds: new Set(), suppliers: new Map(), snapshots: new Map(), overrides: new Map(), version: 0, active: null, timer: null }
+      const group = pendingGroups.get(projectId) ?? { projectId, sheetIds: new Set(), suppliers: new Map(), snapshots: new Map(), overrides: new Map(), intents: new Map(), version: 0, active: null, timer: null }
       for (const sheet of initial) {
         group.sheetIds.add(sheet.id)
         group.snapshots.set(sheet.id, structuredClone(sheet))

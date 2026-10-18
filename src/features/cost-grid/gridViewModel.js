@@ -55,15 +55,16 @@ export function rowLayoutSignatures(visibleRows, showImages, lastVisibleIndexes,
 
 export function visibleBoqGroups(visibleRows) {
   const groups = new Map()
-  let previousCode = null
+  let previousKey = null
   let groupIndex = -1
   visibleRows.forEach((row) => {
     const code = normalizeBoqCode(row.boqCode)
-    if (!code) { previousCode = null; return }
-    const startsGroup = code !== previousCode
+    if (!code && !row.sourceItemId) { previousKey = null; return }
+    const key = row.sourceItemId ? `import:${row.sourceItemId}` : `legacy:${code}`
+    const startsGroup = key !== previousKey
     if (startsGroup) groupIndex += 1
     groups.set(row.id, { tone: groupIndex % 2 === 0 ? 'a' : 'b', startsGroup })
-    previousCode = code
+    previousKey = key
   })
   return groups
 }

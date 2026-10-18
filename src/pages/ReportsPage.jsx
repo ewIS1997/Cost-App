@@ -567,7 +567,7 @@ export function ReportsPage() {
     matrix.forEach((line, rowOffset) => line.forEach((value, columnOffset) => {
       const column = columns[startColumn + columnOffset]
       const row = visible[startRow + rowOffset]
-      if (column?.key !== 'remark' || !row || row.unassignedId || !row.sheetId || !row.boqCode) return
+       if (column?.key !== 'remark' || !row || row.sourceItemId || row.unassignedId || !row.sheetId || !row.boqCode) return
       const sourceSheet = latest.sheets.find((sheet) => sheet.id === row.sheetId)
       const previousText = sourceSheet?.data.reportRemarks?.[normalizeBoqCode(row.boqCode)] ?? ''
       if (normalizeReportRemark(previousText) !== normalizeReportRemark(value)) remarkLearning.push({ row, previousText, nextText: value })

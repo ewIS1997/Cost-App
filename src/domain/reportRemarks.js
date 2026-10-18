@@ -22,18 +22,27 @@ export function resolveReportRemarkTarget(sheets, { sheetId, rowId }) {
   const sheet = sheets.find((item) => item.id === sheetId)
   const row = sheet?.data?.rows?.find((item) => item.id === rowId)
   if (!sheet || !row) return null
-  return { sheetId, rowId, boqCode: normalizeBoqCode(row.boqCode) }
+  return { sheetId, rowId, ...(row.sourceItemId ? { sourceItemId: row.sourceItemId } : {}), boqCode: normalizeBoqCode(row.boqCode) }
 }
 
-export function getReportRemark(sheets, { sheetId, boqCode }) {
-  return sheets.find((item) => item.id === sheetId)?.data?.reportRemarks?.[normalizeBoqCode(boqCode)] ?? ''
+export function getReportRemark(sheets, { sheetId, boqCode, sourceItemId }) {
+  const data = sheets.find((item) => item.id === sheetId)?.data
+  return sourceItemId ? data?.reportItemText?.[sourceItemId]?.remark ?? '' : data?.reportRemarks?.[normalizeBoqCode(boqCode)] ?? ''
 }
 
 /** Save to the independently stored reportRemarks map; never touches row.remark. */
-export function writeReportRemark(draft, boqCode, value) {
+export function writeReportRemark(draft, boqCode, value, sourceItemId = null) {
   const code = normalizeBoqCode(boqCode)
   const remark = normalizeReportRemark(value)
   if (remark.length > REMARK_LIMIT) throw new Error(`Remark must be ${REMARK_LIMIT} characters or fewer.`)
+  if (sourceItemId) {
+    draft.reportItemText ??= {}
+    const current = draft.reportItemText[sourceItemId] ?? { description: '', remark: '' }
+    const next = { ...current, remark }
+    if (!next.description && !next.remark) delete draft.reportItemText[sourceItemId]
+    else draft.reportItemText[sourceItemId] = next
+    return remark
+  }
   draft.reportRemarks ??= {}
   if (remark) draft.reportRemarks[code] = remark
   else delete draft.reportRemarks[code]

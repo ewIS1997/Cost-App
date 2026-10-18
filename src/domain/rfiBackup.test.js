@@ -41,7 +41,7 @@ test('version-5 backup cannot omit RFI arrays or silently migrate an unknown ver
   const { base } = projectFixture()
   const version5 = { ...base, schemaVersion: 5 }; delete version5.rfiDocuments
   assert.throws(() => migrateBackup(version5), /RFI backup documents and images must be arrays/)
-  assert.throws(() => migrateBackup({ ...base, schemaVersion: 8 }), /Unsupported project backup/)
+  assert.throws(() => migrateBackup({ ...base, schemaVersion: 8 }), /BOQ workbook field/)
 })
 
 test('version-2 backup converts legacy RFI documents to the merged inquiry schema', () => {

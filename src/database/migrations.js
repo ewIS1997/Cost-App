@@ -170,7 +170,8 @@ export function migrateAppSettings(settings) {
 
 export function migrateBackup(value,options={}) {
   if (value?.backupType==='boq-cost-load-project') {
-    if (![1, 2, 3, 4, 5, 6, 7].includes(value.schemaVersion)) throw new Error('Unsupported project backup type or schema version.')
+    if (![1, 2, 3, 4, 5, 6, 7, 8].includes(value.schemaVersion)) throw new Error('Unsupported project backup type or schema version.')
+    if (value.schemaVersion === 8) { const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
     if (value.schemaVersion === 1) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 2) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 3) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
@@ -188,7 +189,8 @@ export function migrateBackup(value,options={}) {
     return migrated
   }
   if (value?.backupType==='boq-cost-load-all-projects') {
-    if (![1, 2, 3, 4, 5, 6, 7].includes(value.schemaVersion)) throw new Error('Unsupported all-projects backup type or schema version.')
+    if (![1, 2, 3, 4, 5, 6, 7, 8].includes(value.schemaVersion)) throw new Error('Unsupported all-projects backup type or schema version.')
+    if (value.schemaVersion === 8) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
     if (value.schemaVersion === 1) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 2) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 3) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }

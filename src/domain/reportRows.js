@@ -19,21 +19,24 @@ export function createProjectSummaryRows(sheets = [], unassignedItems = []) {
       unitsByCode.set(code, units)
     }
     return sheetSummary.boqGroups.map((group) => {
-      const item = itemCosts.get(group.code)
-      const units = unitsByCode.get(group.code)
+      const groupedRows = group.sourceItemId ? rows.filter((row) => row.sourceItemId === group.sourceItemId) : rows.filter((row) => !row.sourceItemId && normalizeBoqCode(row.boqCode) === group.code)
+      const item = group.sourceItemId ? summarizeBoqItemCosts(groupedRows).get(group.code) : itemCosts.get(group.code)
+      const units = group.sourceItemId ? new Map(groupedRows.map((row) => [normalizeText(row.unit).toLocaleLowerCase(), normalizeText(row.unit)])) : unitsByCode.get(group.code)
       const unit = units?.size === 1 ? [...units.values()][0] : ''
+      const itemText = group.sourceItemId ? sheet.data?.reportItemText?.[group.sourceItemId] : null
       return {
-        id: `${sheet.id}:${group.code || '__unassigned__'}`,
+        id: group.sourceItemId ? `import:${group.sourceItemId}` : `${sheet.id}:${group.code || '__unassigned__'}`,
         sheetId: sheet.id,
         sheet: sheet.name,
         boqCode: group.code,
-        description: sheet.data?.reportDescriptions?.[group.code] ?? '',
+        sourceItemId: group.sourceItemId ?? undefined,
+        description: itemText?.description ?? (group.sourceItemId ? '' : sheet.data?.reportDescriptions?.[group.code] ?? ''),
         boqQty: item?.maxBoqQty ?? null,
         unit,
         unitCost: item?.unitCost ?? null,
         totalCost: group.total,
         percentage: projectTotal === 0 ? null : group.total / projectTotal * 100,
-        remark: sheet.data?.reportRemarks?.[group.code] ?? '',
+        remark: itemText?.remark ?? (group.sourceItemId ? '' : sheet.data?.reportRemarks?.[group.code] ?? ''),
       }
     })
   })
@@ -42,7 +45,7 @@ export function createProjectSummaryRows(sheets = [], unassignedItems = []) {
     const totalCost = (item.rows ?? []).reduce((sum, row) => sum + (getRowDerivedValues(row).totalCost ?? 0), 0)
     const units = new Map((item.rows ?? []).map((row) => [normalizeText(row.unit).toLocaleLowerCase(), normalizeText(row.unit)]))
     return {
-      id: `unassigned:${item.id}`, unassignedId: item.id, sheetId: 'unassigned', attachmentSheetId: item.attachmentSheetId,
+      id: item.sourceItemId ? `import:${item.sourceItemId}` : `unassigned:${item.id}`, sourceItemId: item.sourceItemId, unassignedId: item.id, sheetId: 'unassigned', attachmentSheetId: item.attachmentSheetId,
       attachmentCode: item.attachmentCode, sheet: 'Items needing a sheet', boqCode: normalizeBoqCode(item.boqCode),
       description: item.description ?? '', boqQty: costs?.maxBoqQty ?? null, unit: units.size === 1 ? [...units.values()][0] : '',
       unitCost: costs?.unitCost ?? null, totalCost, percentage: projectTotal === 0 ? null : totalCost / projectTotal * 100, remark: item.remark ?? '',

@@ -15,7 +15,17 @@ export function validateReportDescriptions(value) {
   return errors
 }
 
-export function writeReportDescription(draft, boqCode, value) {
+export function writeReportDescription(draft, boqCode, value, sourceItemId = null) {
+  if (sourceItemId) {
+    const description = normalizeReportDescription(value)
+    if (description.length > DESCRIPTION_LIMIT) throw new Error(`Description must be ${DESCRIPTION_LIMIT} characters or fewer.`)
+    draft.reportItemText ??= {}
+    const current = draft.reportItemText[sourceItemId] ?? { description: '', remark: '' }
+    const next = { ...current, description }
+    if (!next.description && !next.remark) delete draft.reportItemText[sourceItemId]
+    else draft.reportItemText[sourceItemId] = next
+    return description
+  }
   const code = normalizeBoqCode(boqCode)
   const description = normalizeReportDescription(value)
   if (description.length > DESCRIPTION_LIMIT) throw new Error(`Description must be ${DESCRIPTION_LIMIT} characters or fewer.`)

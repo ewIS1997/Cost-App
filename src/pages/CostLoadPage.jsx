@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { Boxes, CircleHelp, Eye, EyeOff, ImagePlus, ListPlus, Plus, Redo2, Search, Undo2 } from 'lucide-react'
 import { Modal } from '../components/Modal.jsx'
 import { CostGrid } from '../features/cost-grid/CostGrid.jsx'
@@ -8,13 +9,18 @@ import { useWorkspaceStore } from '../stores/workspaceStore.js'
 import { formatNumber, getRowDerivedValues } from '../domain/calculations.js'
 import { ROW_LIMIT } from '../domain/constants.js'
 import { normalizeBoqCode } from '../domain/normalization.js'
+import { countAssignedBoqItems } from '../domain/boqItemIdentity.js'
 import { projectVisibleRowIds } from '../domain/projection.js'
-import { useUiStore } from '../stores/uiStore.js'
+import { notify, useUiStore } from '../stores/uiStore.js'
 import { AssemblyDialog } from '../features/assemblies/AssemblyDialog.jsx'
 import { RemarkEditor } from '../features/report-remarks/RemarkEditor.jsx'
 import { getReportRemark, resolveReportRemarkTarget, writeReportRemark } from '../domain/reportRemarks.js'
 import { extractRemarkPhrases } from '../domain/remarkSuggestions.js'
 import { saveReportsRemarkWithLearning } from '../features/report-remarks/saveReportsRemark.js'
+import { BoqPricedExportDialog } from '../features/upload-boq/BoqPricedExportDialog.jsx'
+import { isProjectPristineForBoqImport, loadBoqWorkbookMetadata, savePricingFactor } from '../database/boqRepository.js'
+import { effectivePricingFactor } from '../features/upload-boq/boqPricing.js'
+import { projectRoutePath } from '../domain/projectRoutes.js'
 
 export function CostLoadPage() {
   const gridActions = useRef(null)
@@ -23,11 +29,21 @@ export function CostLoadPage() {
   const [assembliesOpen, setAssembliesOpen] = useState(false)
   const [assemblySource, setAssemblySource] = useState(null)
   const [reportRemarkTarget, setReportRemarkTarget] = useState(null)
+  const [pricedExportOpen, setPricedExportOpen] = useState(false)
+  const [boqMetadataState, setBoqMetadata] = useState(null)
+  const [pricingDraft, setPricingDraft] = useState(null)
+  const [pricingError, setPricingError] = useState('')
+  const navigate = useNavigate()
   const [showImages, setShowImages] = useState(() => { try { return localStorage.getItem('boq-cost-load-show-images') !== 'false' } catch { return true } })
   const preferences=useUiStore((state)=>state.preferences)
   const { project, sheets, assemblies, activeSheetId, saveStatus, undoSheet, redoSheet, mutateSheet } = useWorkspaceStore()
-  const seedPhrases = useMemo(() => sheets.flatMap((item) => Object.values(item.data.reportRemarks ?? {}).flatMap(extractRemarkPhrases)), [sheets])
+  const seedPhrases = useMemo(() => sheets.flatMap((item) => [...Object.values(item.data.reportRemarks ?? {}), ...Object.values(item.data.reportItemText ?? {}).map((text) => text.remark)].flatMap(extractRemarkPhrases)), [sheets])
   const sheet = sheets.find((item) => item.id === activeSheetId)
+  useEffect(() => { let alive = true; if (project?.id) loadBoqWorkbookMetadata(project.id).then((value) => { if (alive) setBoqMetadata({ projectId: project.id, value }) }).catch((error) => { if (alive) notify(error.message, 'error') }); return () => { alive = false } }, [project?.id])
+  const boqMetadata = boqMetadataState?.projectId === project?.id ? boqMetadataState.value : null
+  const boqPristine = useMemo(() => isProjectPristineForBoqImport(project, sheets), [project, sheets])
+  const boqUploadDisabled = Boolean(boqMetadata) || !boqPristine
+  const boqUploadReason = boqMetadata ? 'Already uploaded for this project.' : !boqPristine ? 'Upload BOQ is available only for an empty project, and only once.' : ''
   if (!project || !sheet) return <div className="placeholder-panel">Loading workspace…</div>
   const remarkVisible = !sheet.data.hiddenColumnKeys.includes('remark')
   const rows = sheet.data.rows
@@ -36,7 +52,7 @@ export function CostLoadPage() {
   const visibleRows = visibleIds.map((id) => rowsById.get(id)).filter(Boolean)
   const total = visibleRows.reduce((sum, row) => sum + (getRowDerivedValues(row).totalCost ?? 0), 0)
   const usedCost = visibleRows.reduce((sum, row) => sum + (getRowDerivedValues(row).usedCost ?? 0), 0)
-  const boqItemCount = new Set(visibleRows.map((row) => normalizeBoqCode(row.boqCode)).filter(Boolean)).size
+  const boqItemCount = countAssignedBoqItems(visibleRows, sheet.id)
   const toggleRemark = () => mutateSheet(sheet.id, (draft) => {
     draft.hiddenColumnKeys = remarkVisible
       ? [...draft.hiddenColumnKeys, 'remark']
@@ -61,6 +77,14 @@ export function CostLoadPage() {
       </div>
       <span className="toolbar-divider" />
       <ExcelExchangeControls compact projectName={project.name} sheet={sheet} />
+      <span className="toolbar-divider" />
+      <div className="toolbar-group" aria-label="Original BOQ">
+        <button type="button" className="tool-button" disabled={boqUploadDisabled} title={boqUploadReason || 'Upload an original BOQ into this empty project.'} onClick={async () => { try { await useWorkspaceStore.getState().guardNavigation(); navigate(projectRoutePath(project, 'upload-boq'), { state: { boqExpected: { projectId: project.id, projectUpdatedAt: project.updatedAt, sheetId: sheet.id, sheetUpdatedAt: sheet.updatedAt } } }) } catch (error) { notify(error.message, 'error') } }}><span>Upload BOQ</span></button>
+        <button type="button" className="tool-button" disabled={!boqMetadata} onClick={async () => { try { await useWorkspaceStore.getState().guardNavigation(); navigate(projectRoutePath(project, 'original-boq')) } catch (error) { notify(error.message, 'error') } }} title="View the saved original workbook read-only">Preview Original BOQ</button>
+        {boqMetadata ? <label className="tool-button" aria-label="Pricing factor">Pricing Factor <input aria-label="Pricing Factor cost share" inputMode="decimal" value={pricingDraft ?? effectivePricingFactor(project).toFixed(2)} onFocus={() => { if (pricingDraft === null) setPricingDraft(effectivePricingFactor(project).toFixed(2)) }} onChange={(event) => { setPricingDraft(event.target.value); setPricingError('') }} onBlur={async () => { if (pricingDraft === null) return; const value = pricingDraft.trim() === '' ? null : Number(pricingDraft); try { const saved = await savePricingFactor(project.id, value); useWorkspaceStore.getState().syncProject(saved); setPricingDraft(null); setPricingError(''); } catch (error) { setPricingError(error.message) } }} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }} /><span title="Cost share: 0.65 means cost is 65% of sale">cost share (0.65 = 65%)</span>{pricingError && <small role="alert">{pricingError}</small>}</label> : <span className="tool-button" aria-label="Pricing factor">Pricing Factor <strong>{effectivePricingFactor(project).toFixed(2)}</strong></span>}
+        <button type="button" className="tool-button" disabled={!boqMetadata} title={!boqMetadata ? 'Upload an original BOQ first.' : 'Preview validated selling prices and mapped workbook changes.'} onClick={() => setPricedExportOpen(true)}>Download Priced BOQ</button>
+        {boqUploadReason && <small className="upload-boq-disabled-reason" role="note">{boqUploadReason}</small>}
+      </div>
       <span className="toolbar-divider" />
         <div className="toolbar-group" aria-label="Worksheet search">
           <button type="button" className="tool-button" onClick={() => gridActions.current?.openFind()} title="Find and replace (Ctrl+F)"><Search /><span>Find</span></button>
@@ -104,27 +128,29 @@ export function CostLoadPage() {
         <p>Select any cell in a coded BQ item and press <kbd>Ctrl/Cmd</kbd> + <kbd>V</kbd> with an image on the clipboard, or choose <strong>Add Image</strong>. Images appear below the item’s last visible resource row; use <strong>Show Images</strong> / <strong>Hide Images</strong> to control the galleries.</p>
       </div>
     </Modal>}
+    {pricedExportOpen && <BoqPricedExportDialog projectId={project.id} onClose={() => setPricedExportOpen(false)} />}
     {reportRemarkTarget && (() => {
       const currentTarget = reportRemarkTarget
-      const itemRows = sheet.data.rows.filter((row) => normalizeBoqCode(row.boqCode) === currentTarget.boqCode)
+       const itemRows = sheet.data.rows.filter((row) => currentTarget.sourceItemId ? row.sourceItemId === currentTarget.sourceItemId : !row.sourceItemId && normalizeBoqCode(row.boqCode) === currentTarget.boqCode)
       const title = `Reports Remark · ${currentTarget.boqCode || 'Unassigned BQ item'}`
       const save = (value) => {
         const validateTarget = () => {
           const actual = resolveReportRemarkTarget(useWorkspaceStore.getState().sheets, reportRemarkTarget)
-          if (!actual || actual.boqCode !== currentTarget.boqCode || actual.sheetId !== currentTarget.sheetId) throw new Error('The selected BQ item changed while editing. Your draft is still available; close this editor and reopen it for the current item.')
-        }
-        return saveReportsRemarkWithLearning({
-          projectId: useWorkspaceStore.getState().project?.id,
-          sheetId: currentTarget.sheetId,
-          boqCode: currentTarget.boqCode,
-          previousText: currentTarget.initialValue,
-          nextText: value,
-          validateTarget,
-          mutateSheet: () => { useWorkspaceStore.getState().mutateSheet(currentTarget.sheetId, (draft) => writeReportRemark(draft, currentTarget.boqCode, value)) },
+           if (!actual || actual.boqCode !== currentTarget.boqCode || actual.sheetId !== currentTarget.sheetId || actual.sourceItemId !== currentTarget.sourceItemId) throw new Error('The selected BQ item changed while editing. Your draft is still available; close this editor and reopen it for the current item.')
+         }
+         return saveReportsRemarkWithLearning({
+           projectId: useWorkspaceStore.getState().project?.id,
+           sheetId: currentTarget.sheetId,
+           boqCode: currentTarget.boqCode,
+           sourceItemId: currentTarget.sourceItemId,
+           previousText: currentTarget.initialValue,
+           nextText: value,
+           validateTarget,
+            mutateSheet: () => { useWorkspaceStore.getState().mutateSheet(currentTarget.sheetId, (draft) => writeReportRemark(draft, currentTarget.boqCode, value, currentTarget.sourceItemId)) },
           flushProject: (projectId) => useWorkspaceStore.getState().flushProject(projectId),
         })
       }
-      return <RemarkEditor key={`${currentTarget.sheetId}:${currentTarget.rowId}`} dialog title={title} label={`${sheet.name} · ${currentTarget.boqCode || 'Unassigned'} · ${itemRows.length} row${itemRows.length === 1 ? '' : 's'}`} initialValue={currentTarget.initialValue} seedPhrases={seedPhrases} onSave={save} onCancel={() => setReportRemarkTarget(null)} />
+       return <RemarkEditor key={`${currentTarget.sheetId}:${currentTarget.sourceItemId ?? currentTarget.rowId}`} dialog title={title} label={`${sheet.name} · ${currentTarget.boqCode || 'Unassigned'} · ${itemRows.length} row${itemRows.length === 1 ? '' : 's'}`} initialValue={currentTarget.initialValue} seedPhrases={seedPhrases} onSave={save} onCancel={() => setReportRemarkTarget(null)} />
     })()}
     {(assembliesOpen || assemblySource) && <AssemblyDialog
       project={project}

@@ -128,3 +128,14 @@ database.version(14).stores({
     this.value = migrateRfiDocumentV5(document)
   })
 })
+database.version(15).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: '&projectId, workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+})

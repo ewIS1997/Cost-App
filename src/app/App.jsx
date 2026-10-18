@@ -13,6 +13,8 @@ import { SettingsPage } from '../pages/SettingsPage.jsx'
 import { SummaryPage } from '../pages/SummaryPage.jsx'
 import { ResourcesPage } from '../pages/ResourcesPage.jsx'
 import { RfiPage } from '../pages/RfiPage.jsx'
+import { UploadBoqPage } from '../pages/UploadBoqPage.jsx'
+import { OriginalBoqPage } from '../pages/OriginalBoqPage.jsx'
 import { listProjectsWithSheetCounts } from '../database/repositories.js'
 import { canonicalProjectRoutePath, findProjectByRouteSegment } from '../domain/projectRoutes.js'
 
@@ -25,6 +27,8 @@ export function App() {
           <Route path="/projects" element={<ProjectsPage />} />
           <Route path="/projects/new" element={<NewProjectPage />} />
           <Route path="/projects/:projectRoute/cost-load" element={<ProjectRoute section="cost-load"><CostLoadPage /></ProjectRoute>} />
+          <Route path="/projects/:projectRoute/upload-boq" element={<ProjectRoute section="upload-boq"><UploadBoqPage /></ProjectRoute>} />
+          <Route path="/projects/:projectRoute/original-boq" element={<ProjectRoute section="original-boq"><OriginalBoqPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/resources" element={<ProjectRoute section="resources"><ResourcesPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/summary" element={<ProjectRoute section="summary"><SummaryPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/reports" element={<ProjectRoute section="reports"><ReportsPage /></ProjectRoute>} />

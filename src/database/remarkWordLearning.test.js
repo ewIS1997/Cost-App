@@ -196,6 +196,75 @@ test('a later edit finishes an earlier persisted event instead of stranding it',
   } finally { await cleanup() }
 })
 
+test('same-code imported remarks stage and learn independently exactly once', async () => {
+  await reset()
+  try {
+    await putSheet({}, { reportItemText: {} })
+    const remarks = {}
+    const options = (sourceItemId, text) => ({
+      projectId: 'p1', sheetId: 's1', boqCode: 'A', sourceItemId, previousText: '', nextText: text,
+      mutateSheet: () => { remarks[sourceItemId] = text },
+      flushProject: () => putSheet({}, { reportItemText: Object.fromEntries(Object.entries(remarks).map(([id, remark]) => [id, { description: '', remark }])) }),
+    })
+    const [a, b] = await Promise.all([
+      saveReportsRemarkWithLearning(options('source-a', 'Zentraflex')),
+      saveReportsRemarkWithLearning(options('source-b', 'Quasiflex')),
+    ])
+    assert.equal(a.learned, true)
+    assert.equal(b.learned, true)
+    assert.equal(getWord(await listLearnedRemarkWords(), 'Zentraflex')?.frequency, 1)
+    assert.equal(getWord(await listLearnedRemarkWords(), 'Quasiflex')?.frequency, 1)
+    assert.equal((await pending()).length, 0)
+  } finally { await cleanup() }
+})
+
+test('a failed imported remark write remains pending and learns only after its item text is saved', async () => {
+  await reset()
+  try {
+    await putSheet({}, { reportItemText: {} })
+    const options = {
+      projectId: 'p1', sheetId: 's1', boqCode: 'A', sourceItemId: 'source-a', previousText: '', nextText: 'Zentraflex',
+      mutateSheet: () => {}, flushProject: async () => { throw new Error('disk full') },
+    }
+    await assert.rejects(() => saveReportsRemarkWithLearning(options), /disk full/)
+    assert.equal((await pending()).length, 1)
+    assert.equal(getWord(await listLearnedRemarkWords(), 'Zentraflex'), undefined)
+
+    await putSheet({}, { reportItemText: { 'source-a': { description: '', remark: 'Zentraflex' } } })
+    assert.equal(getWord(await listLearnedRemarkWords(), 'Zentraflex')?.frequency, 1)
+    assert.equal((await pending()).length, 0)
+  } finally { await cleanup() }
+})
+
+test('an imported pending save recovers by source ID and cannot learn from a same-code sibling', async () => {
+  await reset()
+  try {
+    await putSheet({}, { reportItemText: { sibling: { description: '', remark: 'Zentraflex' } } })
+    const eventId = await stageRemarkLearningEvent({ projectId: 'p1', sheetId: 's1', boqCode: 'A', sourceItemId: 'deleted-item', previousText: '', text: 'Zentraflex' })
+    const firstRecovery = await retryPendingRemarkLearningEvents()
+    assert.equal(firstRecovery.find((result) => result.eventId === eventId).reason, 'not-persisted')
+    assert.equal(getWord(await listLearnedRemarkWords(), 'Zentraflex')?.frequency, 1, 'only the sibling note is present in backfill; pending event did not consume it')
+
+    await putSheet({}, { reportItemText: { 'deleted-item': { description: '', remark: 'Zentraflex' } } })
+    database.close()
+    await database.open()
+    const restartedRepository = await import('./repositories.js?imported-learning-restart')
+    await restartedRepository.retryPendingRemarkLearningEvents()
+    const recoveredWords = await listLearnedRemarkWords()
+    assert.equal(getWord(recoveredWords, 'Zentraflex')?.frequency, 2, 'the item event learns once after its own text persists')
+    assert.equal((await pending()).length, 0)
+  } finally { await cleanup() }
+})
+
+test('imported remarks participate in legacy word-history backfill and backup collection', async () => {
+  await reset()
+  try {
+    await putSheet({}, { reportItemText: { 'source-a': { description: '', remark: 'ZentraflexImported' } } })
+    const words = await listLearnedRemarkWords()
+    assert.equal(getWord(words, 'ZentraflexImported')?.frequency, 1)
+  } finally { await cleanup() }
+})
+
 test('a retained word below the first management page can be found, removed, and stays removed', async () => {
   await reset()
   try {

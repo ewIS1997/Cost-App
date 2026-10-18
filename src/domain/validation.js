@@ -6,6 +6,8 @@ import { evaluateArithmeticExpression } from './arithmetic.js'
 import { IMAGE_ATTACHMENT_MAX_BYTES, IMAGE_ATTACHMENT_MAX_DIMENSION } from './imageAttachments.js'
 import { validateReportRemarks } from './reportRemarks.js'
 import { validateReportDescriptions } from './reportDescriptions.js'
+import { validateReportItemText } from './reportItemText.js'
+import { validateBoqWorkbookBackup } from './boqWorkbookBackup.js'
 import { RFI_IMAGE_MAX_BYTES, validateRfiDocument, validateRfiDocumentV1, validateRfiDocumentV2, validateRfiDocumentV3, validateRfiDocumentV4, validateRfiDocumentV5, collectRfiImageIds, migrateRfiDocumentV1, migrateRfiDocumentV2, migrateRfiDocumentV3, migrateRfiDocumentV4, migrateRfiDocumentV5 } from './rfiDocument.js'
 
 const own=(object,key)=>Object.prototype.hasOwnProperty.call(object,key)
@@ -16,9 +18,10 @@ export function validateRow(row, index=0, ids=new Set()) {
   if (typeof row.id!=='string' || !row.id.trim()) errors.push(`${label}: id is required.`)
   else if (ids.has(row.id)) errors.push(`${label}: duplicate row id "${row.id}".`); else ids.add(row.id)
     const required=new Set(['id','boqCode','resource','cqbi','unit','cr','rate','override','boqQty','remark'])
-    const allowed=new Set([...required,'expressions'])
+    const allowed=new Set([...required,'expressions','sourceItemId'])
    for (const key of required) if (!own(row,key)) errors.push(`${label}: required field ${key} is missing.`)
   for (const key of Object.keys(row)) if (!allowed.has(key)) errors.push(`${label}: unsupported persisted field ${key}.`)
+  if (own(row, 'sourceItemId') && (typeof row.sourceItemId !== 'string' || !row.sourceItemId.trim() || row.sourceItemId.length > 160)) errors.push(`${label}: sourceItemId must be a nonempty string of at most 160 characters.`)
   for (const [key,max] of [['boqCode',BOQ_CODE_LIMIT],['resource',RESOURCE_LIMIT],['unit',UNIT_LIMIT],['remark',REMARK_LIMIT]]) if (typeof row[key]!=='string' || row[key].length>max) errors.push(`${label}: ${key} must be text of at most ${max} characters.`)
    for (const key of ['cqbi','cr','rate','override','boqQty']) numeric(row[key],`${label} ${key}`,errors)
    if (row.expressions!==undefined) {
@@ -39,8 +42,16 @@ export function validateWorksheet(data) {
    if (data.schemaVersion!==4) errors.push('Worksheet schemaVersion must be 4.')
     errors.push(...validateReportRemarks(data.reportRemarks))
     errors.push(...validateReportDescriptions(data.reportDescriptions))
+    errors.push(...validateReportItemText(data.reportItemText))
    if (!Array.isArray(data.rows) || data.rows.length>ROW_LIMIT) errors.push(`Worksheet must contain 0–${ROW_LIMIT} rows.`)
-  const ids=new Set(); for (const [index,row] of (Array.isArray(data.rows)?data.rows:[]).entries()) errors.push(...validateRow(row,index,ids))
+   const ids=new Set(); for (const [index,row] of (Array.isArray(data.rows)?data.rows:[]).entries()) errors.push(...validateRow(row,index,ids))
+   const codeBySourceId = new Map()
+   for (const row of Array.isArray(data.rows) ? data.rows : []) if (row?.sourceItemId) {
+     const code = normalizeBoqCode(row.boqCode)
+     if (codeBySourceId.has(row.sourceItemId) && codeBySourceId.get(row.sourceItemId) !== code) errors.push(`Imported item ${row.sourceItemId} has resource rows with different BOQ codes.`)
+     codeBySourceId.set(row.sourceItemId, code)
+   }
+   for (const sourceItemId of Object.keys(data.reportItemText ?? {})) if (!codeBySourceId.has(sourceItemId)) errors.push(`Report item text references unavailable imported item ${sourceItemId}.`)
   if (!Array.isArray(data.columnWidths) || data.columnWidths.length!==COLUMN_DEFINITIONS.length || data.columnWidths.some((width)=>!Number.isFinite(width)||width<COLUMN_WIDTH_MIN||width>COLUMN_WIDTH_MAX)) errors.push(`Column widths must contain ${COLUMN_DEFINITIONS.length} values from ${COLUMN_WIDTH_MIN} to ${COLUMN_WIDTH_MAX}.`)
   if (!data.filters || typeof data.filters!=='object') errors.push('Worksheet filters must be an object.')
   else for (const key of Object.keys(data.filters)) { const f=data.filters[key]; if (!COLUMN_KEYS.includes(key)) errors.push(`Unknown filter column "${key}".`); if (!f || typeof f.search!=='string' || typeof f.condition!=='string' || typeof f.conditionValue!=='string' || typeof f.conditionValue2!=='string' || !(f.selected===null || (Array.isArray(f.selected)&&f.selected.every((v)=>typeof v==='string')))) errors.push(`Filter ${key} has an invalid shape.`) }
@@ -61,6 +72,7 @@ export function validateProject(project,sheets) {
   if (typeof project.id!=='string'||!project.id) errors.push('Project id is required.')
   if (typeof project.name!=='string'||!project.name.trim()||project.name.trim().length>PROJECT_NAME_LIMIT) errors.push(`Project name must be non-empty and at most ${PROJECT_NAME_LIMIT} characters.`)
   if (typeof project.darkMode!=='boolean') errors.push('Project darkMode must be boolean.')
+  if (project.pricingFactor !== undefined && (typeof project.pricingFactor !== 'number' || !Number.isFinite(project.pricingFactor) || project.pricingFactor <= 0 || project.pricingFactor > 1)) errors.push('Project pricingFactor must be finite and greater than 0 and at most 1.')
   if (project.routeSlug!==undefined&&(typeof project.routeSlug!=='string'||!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(project.routeSlug))) errors.push('Project routeSlug must be a readable lowercase URL slug.')
   if (project.routeAliases!==undefined&&(!Array.isArray(project.routeAliases)||project.routeAliases.some((slug)=>typeof slug!=='string'||!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug))||new Set(project.routeAliases).size!==project.routeAliases.length)) errors.push('Project routeAliases must be unique readable lowercase URL slugs.')
   if(typeof project.id==='string'&&project.routeSlug===project.id)errors.push('Project routeSlug must not equal its internal ID.')
@@ -80,10 +92,13 @@ export function validateProject(project,sheets) {
         if (typeof item.description!=='string'||item.description.length>DESCRIPTION_LIMIT) errors.push(`${label} description is invalid.`)
         if (typeof item.remark!=='string'||item.remark.length>REMARK_LIMIT) errors.push(`${label} remark is invalid.`)
         if (!Array.isArray(item.rows)||item.rows.length<1||item.rows.length>ROW_LIMIT) errors.push(`${label} must contain 1–${ROW_LIMIT} resource rows.`)
-        else { const rowIds=new Set(); item.rows.forEach((row,rowIndex)=>{ errors.push(...validateRow(row,rowIndex,rowIds).map((error)=>`${label} resource row ${rowIndex+1}: ${error.replace(/^Row \d+:\s*/, '')}`)); if (row && normalizeBoqCode(row.boqCode)!==item.boqCode) errors.push(`${label} resource row ${rowIndex+1} must use its item's BQ code.`) }) }
+        if (item.sourceItemId !== undefined && (typeof item.sourceItemId !== 'string' || !item.sourceItemId.trim() || item.sourceItemId.length > 160)) errors.push(`${label} sourceItemId is invalid.`)
+        else if (item.sourceItemId !== undefined && item.rows?.some((row) => row.sourceItemId !== item.sourceItemId)) errors.push(`${label} resource rows must share the item's sourceItemId.`)
+        else if (item.sourceItemId === undefined && item.rows?.some((row) => row.sourceItemId !== undefined)) errors.push(`${label} imported resource rows require a matching item sourceItemId.`)
+        if (Object.keys(item).some((key)=>!['id','boqCode','description','remark','rows','attachmentSheetId','attachmentCode','sourceItemId'].includes(key))) errors.push(`${label} contains an unsupported field.`)
+        if (Array.isArray(item.rows)) { const rowIds=new Set(); item.rows.forEach((row,rowIndex)=>{ errors.push(...validateRow(row,rowIndex,rowIds).map((error)=>`${label} resource row ${rowIndex+1}: ${error.replace(/^Row \d+:\s*/, '')}`)); if (row && normalizeBoqCode(row.boqCode)!==item.boqCode) errors.push(`${label} resource row ${rowIndex+1} must use its item's BQ code.`) }) }
         if (item.attachmentSheetId!==null&&item.attachmentSheetId!==undefined&&(!Array.isArray(sheets)||!sheets.some((sheet)=>sheet.id===item.attachmentSheetId))) errors.push(`${label} attachment worksheet is invalid.`)
         if (typeof item.attachmentCode!=='string'||item.attachmentCode!==normalizeBoqCode(item.attachmentCode)) errors.push(`${label} attachment code is invalid.`)
-        if (Object.keys(item).some((key)=>!['id','boqCode','description','remark','rows','attachmentSheetId','attachmentCode'].includes(key))) errors.push(`${label} contains an unsupported field.`)
       }
     }
   }
@@ -151,14 +166,20 @@ export function validateBackupAttachments(attachments, projects, sheets) {
   return errors
 }
 export function validateProjectBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||![1,2,3,4,5,6,7].includes(backup.schemaVersion)) return ['Unsupported project backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||![1,2,3,4,5,6,7,8].includes(backup.schemaVersion)) return ['Unsupported project backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
   errors.push(...validateProject(backup.project,backup.sheets)); errors.push(...validateAssemblies(own(backup,'assemblies')?backup.assemblies:[],backup.project?.id)); errors.push(...validateBackupAttachments(backup.attachments,[backup.project],backup.sheets));
   if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, [backup.project], backup.schemaVersion))
+  if (backup.schemaVersion >= 8) {
+    if (!own(backup, 'boqWorkbook')) errors.push('Project backup BOQ workbook field is missing.')
+    if (backup.boqWorkbook != null) {
+      errors.push(...validateBoqWorkbookBackup(backup.boqWorkbook, backup.project?.id))
+    } else if ((backup.sheets ?? []).some((sheet) => sheet.data.rows.some((row) => row.sourceItemId)) || backup.project?.unassignedItems?.some((item) => item.sourceItemId || item.rows?.some((row) => row.sourceItemId))) errors.push('Imported items cannot be backed up without their original BOQ workbook.')
+  }
   return errors
 }
 export function validateAllProjectsBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||![1,2,3,4,5,6,7].includes(backup.schemaVersion)) return ['Unsupported all-projects backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||![1,2,3,4,5,6,7,8].includes(backup.schemaVersion)) return ['Unsupported all-projects backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
   const projects=backup.projects; const sheets=backup.sheets; const assemblies=own(backup,'assemblies')?backup.assemblies:[]
   if (!Array.isArray(projects)||!Array.isArray(sheets)||!Array.isArray(assemblies)) return errors.concat(['Backup projects, sheets, and assemblies must be arrays.'])
@@ -169,6 +190,19 @@ export function validateAllProjectsBackup(backup) {
   if(projects.every((project)=>typeof project?.routeSlug==='string')) errors.push(...validateProjectRouteIdentities(projects))
   for(const assembly of assemblies){if(assembly?.id&&assemblyIds.has(assembly.id))errors.push(`Duplicate assembly id "${assembly.id}" in all-projects backup.`);if(assembly?.id)assemblyIds.add(assembly.id)}
   errors.push(...validateSettings(backup.settings)); errors.push(...validateBackupAttachments(backup.attachments,projects,sheets));
+  if (backup.schemaVersion >= 8) {
+    if (!Array.isArray(backup.boqWorkbooks)) errors.push('Backup BOQ workbooks must be an array.')
+    else {
+      const owners = new Set()
+      for (const record of backup.boqWorkbooks) {
+        const projectId = record?.metadata?.projectId
+        if (owners.has(projectId)) errors.push(`Project ${projectId} has multiple original BOQ workbooks.`)
+        owners.add(projectId)
+        errors.push(...validateBoqWorkbookBackup(record, projectId))
+      }
+      for (const project of projects) if ((sheets.some((sheet) => sheet.projectId === project.id && sheet.data.rows.some((row) => row.sourceItemId)) || project.unassignedItems?.some((item) => item.sourceItemId || item.rows?.some((row) => row.sourceItemId))) && !owners.has(project.id)) errors.push(`Project ${project.id} has imported items but no BOQ workbook.`)
+    }
+  }
   if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, projects, backup.schemaVersion))
   return errors
 }

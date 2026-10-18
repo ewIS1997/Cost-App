@@ -14,7 +14,7 @@ const links = [
 export function AppLayout({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|resources|summary|reports|rfi)$/.test(location.pathname)
+  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|upload-boq|original-boq|resources|summary|reports|rfi)$/.test(location.pathname)
   const { project, saveStatus, retryFailedSaves } = useWorkspaceStore()
   const preferences=useUiStore((state)=>state.preferences)
   const fontFamily=preferences?.fontFamily??'inter'
@@ -84,6 +84,7 @@ export function AppLayout({ children }) {
           <NavLink to={projectRoutePath(project, 'summary')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Summary</NavLink>
           <NavLink to={projectRoutePath(project, 'reports')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Reports</NavLink>
           <NavLink to={projectRoutePath(project, 'rfi')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>RFIs</NavLink>
+          {location.pathname.endsWith('/original-boq') && <NavLink to={projectRoutePath(project, 'original-boq')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Original BOQ</NavLink>}
         </nav>}
         <span className="topbar-label">{project ? project.name : 'PROJECT WORKSPACE'}</span>
         <span className="connection-state"><i /> {project ? saveStatus : 'Local workspace'}{project&&saveStatus==='Save failed'&&<button type="button" onClick={()=>retryFailedSaves().catch((error)=>notify(`Retry failed: ${error.message}`,'error'))}>Retry</button>}</span>
