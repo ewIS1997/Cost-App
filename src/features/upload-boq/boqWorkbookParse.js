@@ -1,7 +1,7 @@
-import ExcelJS from 'exceljs'
 import { EXCEL_IMPORT_LIMIT } from '../../domain/constants.js'
-import { preflightXlsxArchive, preflightXlsxDefinedNames, xlsxPreflightUserMessage } from './xlsxArchivePreflight.js'
-import { adaptExcelJsWorksheet, parseXlsxPreviewOnly } from './xlsxPreviewReader.js'
+import { preflightXlsxArchive, xlsxPreflightUserMessage } from './xlsxArchivePreflight.js'
+import { adaptExcelJsWorksheet, adaptExcelJsWorksheetForOriginal, parseXlsxPreviewOnly } from './xlsxPreviewReader.js'
+import { loadXlsxWorkbookForInspection } from './xlsxWorkbookInspection.js'
 
 export const BOQ_COLUMN_FIELDS = Object.freeze([
   { key: 'boqCode', label: 'BOQ Code', required: true, defaultValue: 'A' },
@@ -100,17 +100,19 @@ async function parseBoqWorkbookInternal(file, { allowReadOnlyPreview = false } =
   try { archive = preflightXlsxArchive(bytes) }
   catch (error) { throw new Error(xlsxPreflightUserMessage(error), { cause: error }) }
   const originalBlob = file.slice(0, file.size, file.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-  try { await preflightXlsxDefinedNames(bytes, archive.workbookXml) }
+  let workbook
+  try { ({ workbook } = await loadXlsxWorkbookForInspection(bytes)) }
   catch (error) {
-    if (!allowReadOnlyPreview || error.code !== 'TOO_MANY_DEFINED_NAMES') throw new Error(xlsxPreflightUserMessage(error), { cause: error })
+    if (!allowReadOnlyPreview) throw new Error(xlsxPreflightUserMessage(error), { cause: error })
     try {
       const readOnly = await parseXlsxPreviewOnly(bytes, archive)
       return {
         workbook: null,
         importable: false,
-        readOnlyReason: 'This workbook has too many defined names for safe import. Preview is read-only; create a clean workbook copy to validate and import.',
+        readOnlyReason: `This workbook could not be prepared safely for import (${error.message}). Preview is read-only.`,
         readOnlyWorkbook: readOnly,
         loadPreviewWorksheet: (index) => readOnly.loadWorksheet(index),
+        loadOriginalWorksheet: (index) => readOnly.loadWorksheet(index),
         originalBlob,
         fileName: file.name,
         worksheets: readOnly.names.map((name, index) => ({ index, name, bounds: null })),
@@ -119,20 +121,22 @@ async function parseBoqWorkbookInternal(file, { allowReadOnlyPreview = false } =
       throw new Error(`The workbook cannot be previewed safely. ${previewError.message}`, { cause: previewError })
     }
   }
-  const workbook = new ExcelJS.Workbook()
-  try { await workbook.xlsx.load(bytes) } catch { throw new Error('This is not a readable .xlsx workbook or the file is damaged.') }
-  if (!workbook.worksheets.length) throw new Error('The workbook contains no worksheets.')
   return {
     workbook,
     importable: true,
     readOnlyWorkbook: null,
     originalBlob,
     fileName: file.name,
-    loadPreviewWorksheet: (index) => {
-      const worksheet = workbook.worksheets[index]
-      if (!worksheet) throw new Error('Choose a worksheet from the workbook.')
-      return adaptExcelJsWorksheet(worksheet)
-    },
+     loadPreviewWorksheet: (index, options) => {
+        const worksheet = workbook.worksheets[index]
+        if (!worksheet) throw new Error('Choose a worksheet from the workbook.')
+        return adaptExcelJsWorksheet(worksheet, options)
+     },
+     loadOriginalWorksheet: (index) => {
+       const worksheet = workbook.worksheets[index]
+       if (!worksheet) throw new Error('Choose a worksheet from the workbook.')
+       return adaptExcelJsWorksheetForOriginal(worksheet)
+     },
     worksheets: workbook.worksheets.map((worksheet, index) => ({ index, name: worksheet.name, bounds: worksheetBounds(worksheet) })),
   }
 }
@@ -144,7 +148,9 @@ export function parseBoqWorkbookForPreview(file) { return parseBoqWorkbookIntern
 export function validateBoqRange(firstRow, lastRow) {
   const first = Number(firstRow), last = Number(lastRow)
   if (!Number.isSafeInteger(first) || first < 1) throw new Error('First row must be a positive whole number.')
+  if (first > MAX_EXCEL_ROW) throw new Error(`Excel rows cannot extend beyond ${MAX_EXCEL_ROW.toLocaleString()}.`)
   if (!Number.isSafeInteger(last) || last < first) throw new Error('Last row must be a whole number at or after the first row.')
+  if (last > MAX_EXCEL_ROW) throw new Error(`Excel rows cannot extend beyond ${MAX_EXCEL_ROW.toLocaleString()}.`)
   if (last - first + 1 > 10000) throw new Error('The selected range cannot exceed 10,000 rows.')
   return { firstRow: first, lastRow: last }
 }

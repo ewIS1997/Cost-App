@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { copyResourcesToBoq, getInheritedBoqQuantity } from './resourceCopy.js'
+import { copyResourcesToBoq, getInheritedBoqQuantity, planResourceReplacement } from './resourceCopy.js'
 
 const resource = (id, boqQty, extra = {}) => ({
   id, boqCode: 'A', resource: `Resource ${id}`, cqbi: 1, unit: 'm²', cr: 1, rate: 25,
@@ -43,4 +43,29 @@ test('quantity zero is valid, null rows do not override destination quantity, an
   assert.equal(getInheritedBoqQuantity([resource('a', 10), resource('b', 20)]), 10)
   const copies = copyResourcesToBoq([resource('source', null)], [resource('destination', 0)], 'B', () => 'new')
   assert.equal(copies[0].boqQty, 0)
+})
+
+test('replacement planner preserves destination identities and reports excess destination rows', () => {
+  const destination = [resource('d1', 100, { sourceItemId: 'destination-item' }), resource('d2', 100, { sourceItemId: 'destination-item' })]
+  const plan = planResourceReplacement([resource('s1', 50, { cqbi: 3 })], destination, 'B', () => 'new-row')
+  assert.deepEqual(plan.rows.map((row) => row.id), ['d1'])
+  assert.deepEqual(plan.rows.map((row) => row.sourceItemId), ['destination-item'])
+  assert.deepEqual(plan.removedRowIds, ['d2'])
+  assert.equal(plan.rows[0].cqbi, 3)
+  assert.equal(plan.rows[0].boqQty, 100)
+})
+
+test('replacement planner creates IDs only for extra rows and preserves PP destination CQBI', () => {
+  const destination = [resource('d1', 100, { cqbi: 7, sourceItemId: 'destination-item' })]
+  let id = 0
+  const plan = planResourceReplacement([
+    resource('s1', 50, { cqbi: 2 }),
+    resource('s2', 50, { cqbi: 3 }),
+    resource('s3', 75, { cqbi: 4 }),
+  ], destination, 'B', () => `new-${++id}`, { preserveDestinationCqbi: true })
+  assert.deepEqual(plan.rows.map((row) => row.id), ['d1', 'new-1', 'new-2'])
+  assert.deepEqual(plan.rows.map((row) => row.sourceItemId), ['destination-item', 'destination-item', 'destination-item'])
+  assert.deepEqual(plan.rows.map((row) => row.cqbi), [7, 7, 7])
+  assert.deepEqual(plan.rows.map((row) => row.boqQty), [100, 100, 75])
+  assert.deepEqual(plan.removedRowIds, [])
 })

@@ -4,10 +4,11 @@ import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import Dexie from 'dexie'
 import { database } from './database.js'
-import { loadBoqWorkbookBlob, savePricingFactor } from './boqRepository.js'
-import { createBlankRow, createProjectRecord, createSheetRecord } from '../domain/normalization.js'
+import { loadBoqWorkbookBlob, savePricingFactor, sheetHasImageAttachments } from './boqRepository.js'
+import { createBlankRow, createId, createProjectRecord, createSheetRecord } from '../domain/normalization.js'
+import { executeResourceReplacement } from '../features/cost-grid/executeResourceReplacement.js'
 import { DATABASE_NAME } from '../domain/constants.js'
-import { commitOriginalBoqImport, isProjectPristineForBoqImport } from './boqRepository.js'
+import { commitOriginalBoqImport, isProjectPristineForBoqImport, isSheetPristineForBoqImport } from './boqRepository.js'
 import { clearLearnedRemarkWords, createProjectWithFirstSheet, createSheetRowDeletionIntent, deleteAllLocalData, deleteProject, duplicateProject, duplicateSheet, exportAllProjectsSnapshot, exportProjectSnapshot, importProjectAsNew, listLearnedRemarkWords, replaceAllProjects, saveReportTableChanges, saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp } from './repositories.js'
 import { validateAllProjectsBackup } from '../domain/validation.js'
 import { migrateBackup } from './migrations.js'
@@ -55,13 +56,52 @@ test('pricing factor patches only the latest project and rejects invalid values'
   await database.close(); await database.delete()
 })
 
+test('sheet image availability checks only attachment metadata for the requested worksheet', async () => {
+  const value = await fixture()
+  assert.equal(await sheetHasImageAttachments(value.sheet.id), false)
+  await database.attachments.put({ id: 'image-on-other-sheet', projectId: value.project.id, sheetId: 'another-sheet' })
+  assert.equal(await sheetHasImageAttachments(value.sheet.id), false)
+  await database.attachments.put({ id: 'image-on-target-sheet', projectId: value.project.id, sheetId: value.sheet.id })
+  assert.equal(await sheetHasImageAttachments(value.sheet.id), true)
+  await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob }), /Remove existing worksheet images/)
+  assert.equal(await database.boqSheetWorkbooks.get(value.sheet.id), undefined)
+  await database.close(); await database.delete()
+})
+
 test('BOQ import is project-scoped, persisted atomically, and second upload is refused', async () => {
   const value = await fixture()
   assert.equal(isProjectPristineForBoqImport(value.project, [value.sheet]), true)
   await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, expectedProjectUpdatedAt: value.project.updatedAt, expectedSheetUpdatedAt: value.sheet.updatedAt, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
-  assert.equal((await database.boqWorkbooks.get(value.project.id)).workbookId, value.metadata.workbookId)
+  assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).workbookId, value.metadata.workbookId)
   assert.equal(await (await database.boqWorkbookBlobs.get(value.metadata.workbookId)).blob.text(), 'original bytes')
-  await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob }), /already been uploaded/)
+  await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob }), /already has an original BOQ/)
+  await database.close(); await database.delete()
+})
+
+test('unit-only worksheet rows block BOQ upload without changing persisted data', async () => {
+  const value = await fixture()
+  assert.equal(isSheetPristineForBoqImport(value.project, value.sheet), true)
+  assert.equal(isProjectPristineForBoqImport(value.project, [value.sheet]), true)
+
+  const unitOnlyRow = { ...createBlankRow(), unit: 'm²' }
+  const targetSheet = { ...value.sheet, data: { ...value.sheet.data, rows: [unitOnlyRow] } }
+  await database.sheets.put(targetSheet)
+  assert.equal(isSheetPristineForBoqImport(value.project, targetSheet), false)
+  assert.equal(isProjectPristineForBoqImport(value.project, [targetSheet]), false)
+
+  await assert.rejects(commitOriginalBoqImport({
+    projectId: value.project.id,
+    expectedSheetId: targetSheet.id,
+    expectedProjectUpdatedAt: value.project.updatedAt,
+    expectedSheetUpdatedAt: targetSheet.updatedAt,
+    candidateSheet: value.candidateSheet,
+    metadata: value.metadata,
+    blob: value.blob,
+  }), /Upload BOQ is available only for an empty worksheet/)
+
+  assert.deepEqual((await database.sheets.get(targetSheet.id)).data.rows, [unitOnlyRow])
+  assert.equal(await database.boqSheetWorkbooks.get(targetSheet.id), undefined)
+  assert.equal(await database.boqWorkbookBlobs.get(value.metadata.workbookId), undefined)
   await database.close(); await database.delete()
 })
 
@@ -69,46 +109,61 @@ test('project snapshot, import-as-new and duplication retain and remap workbook 
   const value = await realXlsxFixture()
   await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, expectedProjectUpdatedAt: value.project.updatedAt, expectedSheetUpdatedAt: value.sheet.updatedAt, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
   const snapshot = await exportProjectSnapshot(value.project.id)
-  const backup = { backupType: 'boq-cost-load-project', schemaVersion: 8, exportedAt: new Date().toISOString(), ...snapshot }
+  const backup = { backupType: 'boq-cost-load-project', schemaVersion: 9, exportedAt: new Date().toISOString(), ...snapshot }
+  const legacyRecord = snapshot.boqWorkbooks[0]
+  const legacyV8 = { ...snapshot, backupType: 'boq-cost-load-project', schemaVersion: 8, exportedAt: new Date().toISOString(), boqWorkbook: {
+    ...legacyRecord,
+    metadata: Object.fromEntries(Object.entries(legacyRecord.metadata).filter(([key]) => key !== 'sheetId')),
+  } }
+  delete legacyV8.boqWorkbooks
+  const migratedV8 = migrateBackup(legacyV8)
+  assert.equal(migratedV8.schemaVersion, 9)
+  assert.equal(migratedV8.boqWorkbooks[0].metadata.sheetId, value.sheet.id)
+  assert.equal(migratedV8.boqWorkbooks[0].data, legacyRecord.data)
   await clearLearnedRemarkWords()
   const persistedSource = await database.sheets.get(value.sheet.id)
   await database.sheets.put({ ...persistedSource, data: { ...persistedSource.data, reportItemText: {} } })
   const imported = await importProjectAsNew(backup)
   assert.equal((await listLearnedRemarkWords()).find((entry) => entry.key === 'backupimportedzentraflex')?.frequency, 1, 'backup import collects imported Reports Remarks')
-  assert.equal((await database.boqWorkbooks.get(imported.project.id)).projectId, imported.project.id)
-  const importedMetadata = await database.boqWorkbooks.get(imported.project.id)
+  const importedMetadata = await database.boqSheetWorkbooks.get(imported.sheets[0].id)
+  assert.equal(importedMetadata.projectId, imported.project.id)
   assert.notEqual(importedMetadata.references[0].sourceItemId, value.metadata.references[0].sourceItemId)
   assert.equal(new Set(importedMetadata.references.map((reference) => reference.sourceItemId)).size, 2)
   assert.deepEqual(importedMetadata.references.map(({ excelRow }) => excelRow), [2, 3])
   const importedSheet = (await database.sheets.where('projectId').equals(imported.project.id).toArray())[0]
   assert.deepEqual(Object.keys(importedSheet.data.reportItemText).sort(), importedMetadata.references.map((reference) => reference.sourceItemId).sort())
-  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(imported.project.id)).arrayBuffer()), value.bytes)
+  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(imported.project.id, imported.sheets[0].id)).arrayBuffer()), value.bytes)
   const restoredSourceSheet = await database.sheets.get(value.sheet.id)
   await database.sheets.put({ ...restoredSourceSheet, data: { ...restoredSourceSheet.data, reportItemText: value.candidateSheet.data.reportItemText } })
   const duplicate = await duplicateProject(value.project.id, 'BOQ lifecycle copy')
-  const duplicateMetadata = await database.boqWorkbooks.get(duplicate.project.id)
+  const duplicateMetadata = await database.boqSheetWorkbooks.get(duplicate.sheets[0].id)
   assert.notEqual(duplicateMetadata.workbookId, value.metadata.workbookId)
   assert.equal(new Set(duplicateMetadata.references.map((reference) => reference.sourceItemId)).size, 2)
   assert.ok(duplicateMetadata.references.every((reference) => !value.metadata.references.some((original) => original.sourceItemId === reference.sourceItemId)))
   assert.deepEqual(duplicateMetadata.references.map(({ excelRow }) => excelRow), [2, 3])
   const duplicateSheetData = duplicate.sheets[0]
   assert.deepEqual(Object.keys(duplicateSheetData.data.reportItemText).sort(), duplicateMetadata.references.map((reference) => reference.sourceItemId).sort())
-  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(duplicate.project.id)).arrayBuffer()), value.bytes)
+  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(duplicate.project.id, duplicate.sheets[0].id)).arrayBuffer()), value.bytes)
   await assert.rejects(duplicateSheet(value.sheet.id, 'Unsafe copy'), /cannot be duplicated independently/)
   const allSnapshot = await exportAllProjectsSnapshot()
-  const allBackup = { backupType: 'boq-cost-load-all-projects', schemaVersion: 8, exportedAt: new Date().toISOString(), ...allSnapshot }
+  const allBackup = { backupType: 'boq-cost-load-all-projects', schemaVersion: 9, exportedAt: new Date().toISOString(), ...allSnapshot }
   assert.deepEqual(validateAllProjectsBackup(allBackup), [])
+  const legacyAllV8 = { ...allSnapshot, backupType: 'boq-cost-load-all-projects', schemaVersion: 8, exportedAt: new Date().toISOString(),
+    boqWorkbooks: allSnapshot.boqWorkbooks.map((record) => ({ ...record, metadata: Object.fromEntries(Object.entries(record.metadata).filter(([key]) => key !== 'sheetId')) })) }
+  const migratedAllV8 = migrateBackup(legacyAllV8)
+  assert.equal(migratedAllV8.schemaVersion, 9)
+  assert.ok(migratedAllV8.boqWorkbooks.every((record) => record.metadata.sheetId))
   await replaceAllProjects(allBackup)
-  const workbookIds = await database.boqWorkbooks.toArray()
+  const workbookIds = await database.boqSheetWorkbooks.toArray()
   assert.equal(workbookIds.length, 3)
   assert.equal(new Set(workbookIds.map((record) => record.workbookId)).size, 3)
   const itemIds = workbookIds.flatMap((record) => record.references.map((reference) => reference.sourceItemId))
   assert.equal(new Set(itemIds).size, 6)
-  for (const record of workbookIds) assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(record.projectId)).arrayBuffer()), value.bytes)
+  for (const record of workbookIds) assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(record.projectId, record.sheetId)).arrayBuffer()), value.bytes)
   await database.close()
   await database.open()
-  assert.deepEqual(await database.boqWorkbooks.get(value.project.id), workbookIds.find((record) => record.projectId === value.project.id))
-  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(value.project.id)).arrayBuffer()), value.bytes)
+  assert.deepEqual(await database.boqSheetWorkbooks.get(value.sheet.id), workbookIds.find((record) => record.projectId === value.project.id))
+  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(value.project.id, value.sheet.id)).arrayBuffer()), value.bytes)
   await database.close(); await database.delete()
 })
 
@@ -116,7 +171,7 @@ test('project deletion removes workbook metadata and Blob atomically', async () 
   const value = await fixture()
   await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, expectedProjectUpdatedAt: value.project.updatedAt, expectedSheetUpdatedAt: value.sheet.updatedAt, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
   await deleteProject(value.project.id)
-  assert.equal(await database.boqWorkbooks.get(value.project.id), undefined)
+  assert.equal(await database.boqSheetWorkbooks.get(value.sheet.id), undefined)
   assert.equal(await database.boqWorkbookBlobs.get(value.metadata.workbookId), undefined)
   await database.close(); await database.delete()
 })
@@ -130,16 +185,29 @@ test('persisted whole-sheet replacement cannot detach imported workbook identiti
   await database.close(); await database.delete()
 })
 
+test('a deletion intent cannot authorize a new row to claim an imported identity with no surviving owner', async () => {
+  const value = await fixture()
+  await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
+  const original = await database.sheets.get(value.sheet.id)
+  const replacementRow = { ...createBlankRow(), boqCode: 'OTHER', sourceItemId: 'source-test' }
+  const replacement = { ...original, data: { ...original.data, rows: [replacementRow], reportItemText: {} } }
+  const intent = createSheetRowDeletionIntent(original, [original.data.rows[0].id])
+  await assert.rejects(saveSheetAndProjectTimestamp(replacement, undefined, intent), /Whole-sheet replacement is blocked/)
+  assert.deepEqual(await database.sheets.get(original.id), original)
+  assert.equal((await database.boqSheetWorkbooks.get(original.id)).references[0].sourceItemId, 'source-test')
+  await database.close(); await database.delete()
+})
+
 test('single-save empty replacement rejects and preserves workbook records', async () => {
   const value = await fixture()
   await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, expectedProjectUpdatedAt: value.project.updatedAt, expectedSheetUpdatedAt: value.sheet.updatedAt, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
   const originalSheet = await database.sheets.get(value.sheet.id)
-  const originalMetadata = await database.boqWorkbooks.get(value.project.id)
+  const originalMetadata = await database.boqSheetWorkbooks.get(value.sheet.id)
   const originalBlob = await database.boqWorkbookBlobs.get(value.metadata.workbookId)
   const replacement = { ...originalSheet, data: { ...originalSheet.data, rows: [], reportItemText: {} } }
   await assert.rejects(saveSheetAndProjectTimestamp(replacement), /Whole-sheet replacement is blocked/)
   assert.deepEqual(await database.sheets.get(value.sheet.id), originalSheet)
-  assert.deepEqual(await database.boqWorkbooks.get(value.project.id), originalMetadata)
+  assert.deepEqual(await database.boqSheetWorkbooks.get(value.sheet.id), originalMetadata)
   assert.equal(await (await database.boqWorkbookBlobs.get(value.metadata.workbookId)).blob.text(), await originalBlob.blob.text())
   await database.close(); await database.delete()
 })
@@ -151,12 +219,12 @@ test('grouped save rejects replacement retaining only an unrelated old row ID', 
   const original = await database.sheets.get(value.sheet.id)
   await saveSheetAndProjectTimestamp({ ...original, data: { ...original.data, rows: [...original.data.rows, addedRow] } })
   const originalSheet = await database.sheets.get(value.sheet.id)
-  const originalMetadata = await database.boqWorkbooks.get(value.project.id)
+  const originalMetadata = await database.boqSheetWorkbooks.get(value.sheet.id)
   const originalBlob = await database.boqWorkbookBlobs.get(value.metadata.workbookId)
   const replacement = { ...originalSheet, data: { ...originalSheet.data, rows: [originalSheet.data.rows[1]], reportItemText: {} } }
   await assert.rejects(saveSheetsAndProjectTimestamp([replacement]), /Whole-sheet replacement is blocked/)
   assert.deepEqual(await database.sheets.get(value.sheet.id), originalSheet)
-  assert.deepEqual(await database.boqWorkbooks.get(value.project.id), originalMetadata)
+  assert.deepEqual(await database.boqSheetWorkbooks.get(value.sheet.id), originalMetadata)
   assert.equal(await (await database.boqWorkbookBlobs.get(value.metadata.workbookId)).blob.text(), await originalBlob.blob.text())
   await database.close(); await database.delete()
 })
@@ -168,7 +236,7 @@ test('grouped empty replacement and single-save unrelated-row replacement both r
   const unrelated = { ...createBlankRow(), boqCode: 'UNRELATED' }
   await saveSheetAndProjectTimestamp({ ...original, data: { ...original.data, rows: [...original.data.rows, unrelated] } })
   const saved = await database.sheets.get(value.sheet.id)
-  const metadata = await database.boqWorkbooks.get(value.project.id)
+  const metadata = await database.boqSheetWorkbooks.get(value.sheet.id)
   const originalBytes = await (await database.boqWorkbookBlobs.get(value.metadata.workbookId)).blob.arrayBuffer()
   for (const [save, rows] of [
     [saveSheetsAndProjectTimestamp, []],
@@ -177,7 +245,7 @@ test('grouped empty replacement and single-save unrelated-row replacement both r
     const replacement = { ...saved, data: { ...saved.data, rows, reportItemText: {} } }
     await assert.rejects(save === saveSheetsAndProjectTimestamp ? save([replacement]) : save(replacement), /Whole-sheet replacement is blocked/)
     assert.deepEqual(await database.sheets.get(value.sheet.id), saved)
-    assert.deepEqual(await database.boqWorkbooks.get(value.project.id), metadata)
+    assert.deepEqual(await database.boqSheetWorkbooks.get(value.sheet.id), metadata)
     assert.deepEqual(await (await database.boqWorkbookBlobs.get(value.metadata.workbookId)).blob.arrayBuffer(), originalBytes)
   }
   await database.close(); await database.delete()
@@ -204,7 +272,7 @@ test('Reports move into unassigned keeps the same imported row and workbook refe
   const nextSheet = { ...sheet, data: { ...sheet.data, rows: [], reportItemText: {} } }
   await assert.doesNotReject(saveReportTableChanges({ project: nextProject, sheets: [nextSheet] }))
   assert.equal((await database.projects.get(project.id)).unassignedItems[0].rows[0].sourceItemId, 'source-test')
-  assert.equal((await database.boqWorkbooks.get(project.id)).references[0].sourceItemId, 'source-test')
+  assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references[0].sourceItemId, 'source-test')
   await database.close(); await database.delete()
 })
 
@@ -215,7 +283,7 @@ test('intentional deletion of the last imported row remains possible and keeps i
   const deleted = { ...saved, data: { ...saved.data, rows: [], reportItemText: {} } }
   await assert.doesNotReject(saveSheetAndProjectTimestamp(deleted, undefined, createSheetRowDeletionIntent(saved, [saved.data.rows[0].id])))
   assert.equal((await database.sheets.get(value.sheet.id)).data.rows.length, 0)
-  assert.equal((await database.boqWorkbooks.get(value.project.id)).references[0].sourceItemId, 'source-test')
+  assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references[0].sourceItemId, 'source-test')
   await database.close(); await database.delete()
 })
 
@@ -236,9 +304,89 @@ test('last imported row deletion can be undone and redone without losing source 
   assert.equal(useWorkspaceStore.getState().sheets.find((sheet) => sheet.id === value.sheet.id).data.rows.length, 0)
   await useWorkspaceStore.getState().flushProject(value.project.id)
   assert.equal((await database.sheets.get(value.sheet.id)).data.rows.length, 0)
-  assert.equal((await database.boqWorkbooks.get(value.project.id)).references[0].sourceItemId, 'source-test')
+  assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references[0].sourceItemId, 'source-test')
   useWorkspaceStore.getState().clear()
   await database.close(); await database.delete()
+})
+
+test('resource replacement persists one-to-one, longer-source and shorter-source BOQ items through undo/redo', async () => {
+  const scenarios = [
+    { sourceCount: 1, destinationCount: 1, preserveDestinationCqbi: false },
+    { sourceCount: 3, destinationCount: 1, preserveDestinationCqbi: true },
+    { sourceCount: 2, destinationCount: 3, preserveDestinationCqbi: false },
+    { sourceCount: 2, destinationCount: 3, preserveDestinationCqbi: true },
+  ]
+  for (const { sourceCount, destinationCount, preserveDestinationCqbi } of scenarios) {
+    const value = await fixture()
+    const sourceItemId = 'source-costed'
+    const destinationItemId = 'source-destination'
+    const makeRow = (id, boqCode, owner, resource, cqbi, rate) => ({
+      ...createBlankRow(), id, boqCode, sourceItemId: owner, resource, cqbi, rate,
+      boqQty: boqCode === 'A' ? 10 : 25,
+    })
+    const importedRows = [
+      ...Array.from({ length: sourceCount }, (_, index) => makeRow(`source-a${index + 1}`, 'A', sourceItemId, ['Labor', 'Material', 'Plant'][index], index + 2, 100 - index * 50)),
+      ...Array.from({ length: destinationCount }, (_, index) => makeRow(`destination-b${index + 1}`, 'B', destinationItemId, `Old ${index + 1}`, 7 + index, 1)),
+    ]
+    const candidateSheet = {
+      ...value.sheet,
+      data: {
+        ...value.sheet.data,
+        rows: importedRows,
+        reportItemText: {
+          [sourceItemId]: { description: 'Source item', remark: '' },
+          [destinationItemId]: { description: 'Destination item', remark: '' },
+        },
+      },
+    }
+    const workbookId = value.metadata.workbookId
+    const metadata = {
+      ...value.metadata,
+      lastRow: 3,
+      references: [sourceItemId, destinationItemId].map((id, index) => ({
+        ...value.metadata.references[0], sourceItemId: id, workbookId,
+        worksheetName: 'BOQ', worksheetIndex: 0, excelRow: index + 2,
+        originalCode: index ? 'B' : 'A', originalCodeCellText: index ? 'B' : 'A', importBoqQty: index ? 25 : 10,
+      })),
+    }
+    await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet, metadata, blob: value.blob })
+    await useWorkspaceStore.getState().load(value.project.id, true)
+    const state = useWorkspaceStore.getState()
+    const currentSheet = state.sheets.find((item) => item.id === value.sheet.id)
+    const expectedColumnWidth = currentSheet.data.columnWidths[0] + (sourceCount === 3 ? 1 : 0)
+    if (sourceCount === 3) state.mutateSheet(currentSheet.id, (draft) => { draft.columnWidths[0] += 1 })
+    const sourceRows = currentSheet.data.rows.filter((row) => row.boqCode === 'A')
+    const destinationRows = currentSheet.data.rows.filter((row) => row.boqCode === 'B')
+    const expectedRetainedIds = destinationRows.slice(0, Math.min(sourceCount, destinationCount)).map((row) => row.id)
+    await executeResourceReplacement({
+      store: useWorkspaceStore, sheetId: currentSheet.id, projectId: value.project.id,
+      destinationCode: 'B', sourceRows, preserveDestinationCqbi, createRowId: createId,
+    })
+    await useWorkspaceStore.getState().flushProject(value.project.id)
+    let saved = await database.sheets.get(value.sheet.id)
+    let savedDestination = saved.data.rows.filter((row) => row.boqCode === 'B')
+    assert.deepEqual(savedDestination.map((row) => row.id).slice(0, expectedRetainedIds.length), expectedRetainedIds)
+    assert.equal(savedDestination.length, sourceCount)
+    assert.ok(savedDestination.every((row) => row.sourceItemId === destinationItemId))
+    assert.deepEqual(savedDestination.map((row) => row.cqbi), preserveDestinationCqbi
+      ? Array(sourceCount).fill(7)
+      : Array.from({ length: sourceCount }, (_, index) => index + 2))
+    assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references.length, 2)
+    if (sourceCount === 3) assert.equal(saved.data.columnWidths[0], expectedColumnWidth)
+
+    useWorkspaceStore.getState().undoSheet(value.sheet.id)
+    await useWorkspaceStore.getState().flushProject(value.project.id)
+    assert.equal((await database.sheets.get(value.sheet.id)).data.rows.filter((row) => row.boqCode === 'B').length, destinationCount)
+    useWorkspaceStore.getState().redoSheet(value.sheet.id)
+    await useWorkspaceStore.getState().flushProject(value.project.id)
+    saved = await database.sheets.get(value.sheet.id)
+    savedDestination = saved.data.rows.filter((row) => row.boqCode === 'B')
+    assert.deepEqual(savedDestination.map((row) => row.id).slice(0, expectedRetainedIds.length), expectedRetainedIds)
+    assert.equal(savedDestination.length, sourceCount)
+    assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references.length, 2)
+    useWorkspaceStore.getState().clear()
+    await database.close(); await database.delete()
+  }
 })
 
 test('a normal cell edit after explicit deletion retains the pending deletion intent', async () => {
@@ -264,7 +412,7 @@ test('two rapid explicit row deletions compose into one authorized save', async 
   useWorkspaceStore.getState().deleteRows(value.sheet.id, [value.candidateSheet.data.rows[0].id])
   await useWorkspaceStore.getState().flushProject(value.project.id)
   assert.equal((await database.sheets.get(value.sheet.id)).data.rows.length, 0)
-  assert.equal((await database.boqWorkbooks.get(value.project.id)).references.length, 1)
+  assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references.length, 1)
   useWorkspaceStore.getState().clear()
   await database.close(); await database.delete()
 })
@@ -293,7 +441,7 @@ test('import commit rejects duplicate and unrecognized mapping keys', async () =
   ]) {
     await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: { ...value.metadata, columns }, blob: value.blob }), /column mapping/i)
   }
-  assert.equal(await database.boqWorkbooks.get(value.project.id), undefined)
+  assert.equal(await database.boqSheetWorkbooks.get(value.sheet.id), undefined)
   await database.close(); await database.delete()
 })
 
@@ -312,9 +460,9 @@ test('real XLSX bytes and source references survive IndexedDB close and reopen',
   await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, expectedProjectUpdatedAt: value.project.updatedAt, expectedSheetUpdatedAt: value.sheet.updatedAt, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
   await database.close()
   await database.open()
-  const savedBlob = await loadBoqWorkbookBlob(value.project.id)
+  const savedBlob = await loadBoqWorkbookBlob(value.project.id, value.sheet.id)
   assert.deepEqual(new Uint8Array(await savedBlob.arrayBuffer()), value.bytes)
-  const savedMetadata = await database.boqWorkbooks.get(value.project.id)
+  const savedMetadata = await database.boqSheetWorkbooks.get(value.sheet.id)
   assert.deepEqual(savedMetadata.sheetNames, ['BOQ', 'Notes'])
   assert.equal(savedMetadata.references[0].excelRow, 2)
   assert.equal(savedMetadata.references[0].originalCodeCellText, '0012')
@@ -334,7 +482,7 @@ test('real XLSX import rolls back sheet, metadata, and Blob when a late transact
   }
   assert.deepEqual(await database.projects.get(value.project.id), beforeProject)
   assert.deepEqual(await database.sheets.get(value.sheet.id), beforeSheet)
-  assert.equal(await database.boqWorkbooks.get(value.project.id), undefined)
+  assert.equal(await database.boqSheetWorkbooks.get(value.sheet.id), undefined)
   assert.equal(await database.boqWorkbookBlobs.get(value.metadata.workbookId), undefined)
   await database.close(); await database.delete()
 })
@@ -344,7 +492,7 @@ test('stale import snapshots and competing commits fail closed', async () => {
   const changedProject = { ...value.project, updatedAt: '2000-01-01T00:00:00.000Z' }
   await database.projects.put(changedProject)
   await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, expectedProjectUpdatedAt: value.project.updatedAt, expectedSheetUpdatedAt: value.sheet.updatedAt, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob }), /project changed during import/i)
-  assert.equal(await database.boqWorkbooks.get(value.project.id), undefined)
+  assert.equal(await database.boqSheetWorkbooks.get(value.sheet.id), undefined)
   await database.projects.put(value.project)
   const staleSheet = { ...value.sheet, updatedAt: '2001-01-01T00:00:00.000Z' }
   await database.sheets.put(staleSheet)
@@ -357,7 +505,7 @@ test('stale import snapshots and competing commits fail closed', async () => {
   const results = await Promise.allSettled([commitOriginalBoqImport(args), commitOriginalBoqImport(args)])
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
   assert.equal(results.filter((result) => result.status === 'rejected').length, 1)
-  const savedMetadata = await database.boqWorkbooks.get(value.project.id)
+  const savedMetadata = await database.boqSheetWorkbooks.get(value.sheet.id)
   const savedBlob = await database.boqWorkbookBlobs.get(savedMetadata.workbookId)
   assert.equal(savedBlob.projectId, value.project.id)
   assert.deepEqual(new Uint8Array(await savedBlob.blob.arrayBuffer()), value.bytes)
@@ -370,34 +518,38 @@ test('import after deleting every imported row remains blocked and preserves ori
   const savedSheet = await database.sheets.get(value.sheet.id)
   const deletedSheet = { ...savedSheet, data: { ...savedSheet.data, rows: [], reportItemText: {} } }
   await saveSheetAndProjectTimestamp(deletedSheet, undefined, createSheetRowDeletionIntent(savedSheet, savedSheet.data.rows.map((row) => row.id)))
-  const metadataBefore = await database.boqWorkbooks.get(value.project.id)
+  const metadataBefore = await database.boqSheetWorkbooks.get(value.sheet.id)
   assert.equal(metadataBefore.references.length, 2)
   const nextWorkbookId = 'next-workbook'
   const nextMetadata = { ...value.metadata, workbookId: nextWorkbookId, references: value.metadata.references.map((reference) => ({ ...reference, workbookId: nextWorkbookId })) }
-  await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: nextMetadata, blob: value.blob }), /already been uploaded/i)
-  assert.deepEqual(await database.boqWorkbooks.get(value.project.id), metadataBefore)
-  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(value.project.id)).arrayBuffer()), value.bytes)
+  await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: nextMetadata, blob: value.blob }), /already has an original BOQ/i)
+  assert.deepEqual(await database.boqSheetWorkbooks.get(value.sheet.id), metadataBefore)
+  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(value.project.id, value.sheet.id)).arrayBuffer()), value.bytes)
   await database.close(); await database.delete()
 })
 
-test('every sheet and the unassigned area must be empty before original BOQ import', async () => {
-  for (const scenario of ['other-sheet-row', 'unassigned-item', 'uncoded-resource']) {
+test('original BOQ import requires only its target worksheet to be empty', async () => {
+  for (const scenario of ['target-sheet-row', 'other-sheet-row', 'unassigned-item']) {
     const value = await realXlsxFixture()
-    if (scenario === 'other-sheet-row') {
+    if (scenario === 'target-sheet-row' || scenario === 'other-sheet-row') {
       const otherSheet = createSheetRecord(value.project.id, 'Other sheet', 1, value.project.updatedAt)
-      otherSheet.data.rows = [{ ...createBlankRow(), boqCode: 'EXISTING' }]
-      await database.sheets.add(otherSheet)
+      if (scenario === 'target-sheet-row') {
+        value.sheet.data.rows = [{ ...createBlankRow(), boqCode: 'EXISTING' }]
+        await database.sheets.put(value.sheet)
+      } else {
+        otherSheet.data.rows = [{ ...createBlankRow(), boqCode: 'EXISTING' }]
+        await database.sheets.add(otherSheet)
+      }
     } else {
-      const row = { ...createBlankRow(), ...(scenario === 'uncoded-resource' ? { resource: 'Existing labor' } : {}) }
-      const unassigned = { id: 'existing-unassigned', boqCode: scenario === 'uncoded-resource' ? '' : 'EXISTING', description: '', remark: '', rows: [row], attachmentSheetId: null, attachmentCode: '' }
+      const row = { ...createBlankRow(), boqCode: 'EXISTING' }
+      const unassigned = { id: 'existing-unassigned', boqCode: 'EXISTING', description: '', remark: '', rows: [row], attachmentSheetId: null, attachmentCode: '' }
       await database.projects.put({ ...value.project, unassignedItems: [unassigned] })
     }
-    const sheets = await database.sheets.where('projectId').equals(value.project.id).toArray()
-    const project = await database.projects.get(value.project.id)
-    assert.equal(isProjectPristineForBoqImport(project, sheets), false, scenario)
-    await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob }), /available only for an empty project/i, scenario)
-    assert.equal(await database.boqWorkbooks.get(value.project.id), undefined)
-    assert.equal(await database.boqWorkbookBlobs.count(), 0)
+    const shouldReject = scenario === 'target-sheet-row'
+    const operation = commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
+    if (shouldReject) await assert.rejects(operation, /available only for an empty worksheet/i, scenario)
+    else await assert.doesNotReject(operation, scenario)
+    assert.equal(Boolean(await database.boqSheetWorkbooks.get(value.sheet.id)), !shouldReject)
     await database.close(); await database.delete()
   }
 })
@@ -406,14 +558,15 @@ test('invalid v8 all-project backup is rejected before replacing linked workbook
   const value = await realXlsxFixture()
   await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
   const snapshot = await exportAllProjectsSnapshot()
-  const invalidBackup = { backupType: 'boq-cost-load-all-projects', schemaVersion: 8, exportedAt: new Date().toISOString(), ...snapshot }
+  const invalidBackup = { backupType: 'boq-cost-load-all-projects', schemaVersion: 8, exportedAt: new Date().toISOString(), ...snapshot,
+    boqWorkbooks: snapshot.boqWorkbooks.map((record) => ({ ...record, metadata: Object.fromEntries(Object.entries(record.metadata).filter(([key]) => key !== 'sheetId')) })) }
   invalidBackup.boqWorkbooks[0].data = 'not base64!'
   const beforeProjects = await database.projects.toArray()
   const beforeSheets = await database.sheets.toArray()
   await assert.rejects(replaceAllProjects(invalidBackup), /data is invalid|base64/i)
   assert.deepEqual(await database.projects.toArray(), beforeProjects)
   assert.deepEqual(await database.sheets.toArray(), beforeSheets)
-  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(value.project.id)).arrayBuffer()), value.bytes)
+  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(value.project.id, value.sheet.id)).arrayBuffer()), value.bytes)
   await database.close(); await database.delete()
 })
 
@@ -427,7 +580,7 @@ test('v7 all-project restore clears obsolete linked workbook tables', async () =
   assert.equal(migrated.schemaVersion, 7)
   await replaceAllProjects(migrated)
   assert.equal(await database.projects.count(), 0)
-  assert.equal(await database.boqWorkbooks.count(), 0)
+  assert.equal(await database.boqSheetWorkbooks.count(), 0)
   assert.equal(await database.boqWorkbookBlobs.count(), 0)
   await database.close(); await database.delete()
 })
@@ -443,17 +596,17 @@ test('project and all-data deletion clean only the requested workbook ownership'
   const secondMetadata = { ...first.metadata, projectId: secondSetup.project.id, workbookId: secondWorkbookId, references: first.metadata.references.map((reference) => ({ ...reference, sourceItemId: secondSourceId, workbookId: secondWorkbookId, importBoqQty: 0, excelRow: 2 })).slice(0, 1) }
   await commitOriginalBoqImport({ projectId: secondSetup.project.id, expectedSheetId: secondSetup.sheets[0].id, candidateSheet: secondCandidate, metadata: secondMetadata, blob: first.blob })
   await deleteProject(first.project.id)
-  assert.equal(await database.boqWorkbooks.get(first.project.id), undefined)
+  assert.equal(await database.boqSheetWorkbooks.get(first.sheet.id), undefined)
   assert.equal(await database.boqWorkbookBlobs.get(first.metadata.workbookId), undefined)
-  assert.equal((await database.boqWorkbooks.get(secondSetup.project.id)).workbookId, secondWorkbookId)
-  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(secondSetup.project.id)).arrayBuffer()), first.bytes)
+  assert.equal((await database.boqSheetWorkbooks.get(secondSetup.sheets[0].id)).workbookId, secondWorkbookId)
+  assert.deepEqual(new Uint8Array(await (await loadBoqWorkbookBlob(secondSetup.project.id, secondSetup.sheets[0].id)).arrayBuffer()), first.bytes)
   await deleteAllLocalData()
-  assert.equal(await database.boqWorkbooks.count(), 0)
+  assert.equal(await database.boqSheetWorkbooks.count(), 0)
   assert.equal(await database.boqWorkbookBlobs.count(), 0)
   await database.close(); await database.delete()
 })
 
-test('real v14 IndexedDB fixture upgrades to v15 without changing existing project data', async () => {
+test('real v14 IndexedDB fixture upgrades to v17 without changing existing project data', async () => {
   await database.close(); await database.delete()
   const legacy = new Dexie(DATABASE_NAME)
   legacy.version(14).stores({
@@ -480,9 +633,48 @@ test('real v14 IndexedDB fixture upgrades to v15 without changing existing proje
     await database.open()
     assert.deepEqual(await database.projects.get(project.id), project)
     assert.deepEqual(await database.sheets.get(sheet.id), sheet)
-    assert.equal(await database.boqWorkbooks.count(), 0)
+    assert.equal(await database.boqSheetWorkbooks.count(), 0)
     assert.equal(await database.boqWorkbookBlobs.count(), 0)
-    assert.deepEqual(database.tables.map((table) => table.name).filter((name) => name.startsWith('boqWorkbook')).sort(), ['boqWorkbookBlobs', 'boqWorkbooks'])
+    assert.deepEqual(database.tables.map((table) => table.name).filter((name) => name === 'boqWorkbookBlobs' || name === 'boqSheetWorkbooks').sort(), ['boqSheetWorkbooks', 'boqWorkbookBlobs'].sort())
+  } finally {
+    legacy.close()
+    await database.close(); await database.delete()
+  }
+})
+
+test('v15 workbook migration preserves split references, chooses a stable owner, and removes the legacy table', async () => {
+  await database.close(); await database.delete()
+  const legacy = new Dexie(DATABASE_NAME)
+  legacy.version(15).stores({
+    projects: 'id, updatedAt, createdAt, name', sheets: 'id, projectId, [projectId+position], updatedAt', settings: 'id',
+    assemblies: 'id, projectId, [projectId+name]', attachments: 'id, projectId, sheetId, [sheetId+boqCode], [projectId+sheetId]',
+    attachmentBlobs: 'id, projectId, sheetId', learnedRemarkPhrases: 'key, frequency, lastUsedAt', learnedRemarkWords: 'key, frequency, lastUsedAt',
+    remarkWordHistoryMeta: 'key', rfiDocuments: 'projectId, updatedAt', rfiImageBlobs: 'id, projectId',
+    boqWorkbooks: '&projectId, workbookId', boqWorkbookBlobs: '&workbookId, projectId',
+  })
+  const timestamp = '2025-01-01T00:00:00.000Z'
+  const first = createSheetRecord('legacy-boq-project', 'First', 0, timestamp)
+  const second = createSheetRecord('legacy-boq-project', 'Second', 1, timestamp)
+  first.data.rows = [{ ...createBlankRow(), sourceItemId: 'legacy-source-a', boqCode: 'A' }]
+  second.data.rows = [{ ...createBlankRow(), sourceItemId: 'legacy-source-b', boqCode: 'B' }]
+  const project = { ...createProjectRecord('Legacy BOQ', second.id, false, timestamp), id: 'legacy-boq-project' }
+  const metadata = { projectId: project.id, workbookId: 'legacy-workbook', references: [
+    { sourceItemId: 'legacy-source-a' }, { sourceItemId: 'legacy-source-b' },
+  ] }
+  const bytes = new Blob(['preserved legacy workbook bytes'])
+  try {
+    await legacy.open()
+    await legacy.projects.add(project)
+    await legacy.sheets.bulkAdd([first, second])
+    await legacy.boqWorkbooks.add(metadata)
+    await legacy.boqWorkbookBlobs.add({ workbookId: metadata.workbookId, projectId: project.id, blob: bytes })
+    await legacy.close()
+    await database.open()
+    const migrated = await database.boqSheetWorkbooks.get(first.id)
+    assert.equal(migrated.legacySheetAssignment, true)
+    assert.deepEqual(migrated.references, metadata.references)
+    assert.equal(await (await database.boqWorkbookBlobs.get(metadata.workbookId)).blob.text(), await bytes.text())
+    assert.equal(await database.tables.some((table) => table.name === 'boqWorkbooks'), false)
   } finally {
     legacy.close()
     await database.close(); await database.delete()

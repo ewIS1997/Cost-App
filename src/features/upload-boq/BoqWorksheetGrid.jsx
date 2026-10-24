@@ -2,9 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { createPortal } from 'react-dom'
 import { Filter, X } from 'lucide-react'
-import { BOQ_COLUMN_FIELDS } from './boqWorkbookParse.js'
+import { BOQ_COLUMN_FIELDS, readBoqCodeCell } from './boqWorkbookParse.js'
 import { createColumnWidthIndex, getVisibleColumnWindow, getVisibleMergeCells, normalizePreviewColumnWidth, normalizePreviewRowHeight, PREVIEW_GEOMETRY, projectVisibleMergeCells, scalePreviewGeometry, sumColumnWidths } from './boqPreviewLayout.js'
 import { previewCellText, previewColumnLetter } from './xlsxPreviewReader.js'
+
+function mappedPreviewText(cell, isBoqCode) {
+  if (!isBoqCode) return previewCellText(cell)
+  const result = readBoqCodeCell({ value: cell?.value, numFmt: cell?.style?.numberFormat })
+  return result.classification === 'valid' ? result.display : previewCellText(cell)
+}
 
 function safeColor(value) {
   if (typeof value !== 'string') return undefined
@@ -188,13 +194,14 @@ export function BoqWorksheetGrid({ worksheet, mapping = {}, onMappingChange, hea
     if (rowIndex >= 0) virtualizer.scrollToIndex(rowIndex, { align: 'center' })
     viewportRef.current.scrollLeft = Math.max(0, widthIndex[columnPosition] - PREVIEW_GEOMETRY.rowHeaderWidth * zoom)
     setViewport({ left: viewportRef.current.scrollLeft, width: viewportRef.current.clientWidth })
-  }, [jumpToMatch, viewRows, visibleColumnSources, widthIndex, virtualizer, zoom])
+  }, [jumpToMatch, viewRows, visibleColumnSources, widthIndex, virtualizer, zoom, headerRow])
 
   useEffect(() => {
-    if (jumpToMatch || !Number.isInteger(jumpToColumn) || jumpToColumn < 1) return
-    const visiblePosition = visibleColumnSources.indexOf(jumpToColumn)
+    const column = typeof jumpToColumn === 'number' ? jumpToColumn : jumpToColumn?.column
+    if (!Number.isInteger(column) || column < 1) return
+    const visiblePosition = visibleColumnSources.indexOf(column)
     if (visiblePosition >= 0 && viewportRef.current) viewportRef.current.scrollLeft = widthIndex[visiblePosition]
-  }, [jumpToColumn, jumpToMatch, visibleColumnSources, widthIndex])
+  }, [jumpToColumn, visibleColumnSources, widthIndex])
 
   const matchesByAddress = useMemo(() => new Map(matches.map((match, index) => [`${match.row}:${match.column}`, index])), [matches])
   if (!worksheet || !rowCount && !headerRow || !columnCount) return <div className="boq-preview-empty" role="status">Choose a worksheet with populated cells to preview.</div>
@@ -265,7 +272,8 @@ export function BoqWorksheetGrid({ worksheet, mapping = {}, onMappingChange, hea
               const mergedHeight = merge
                 ? virtualRows.slice(rowPosition, rowPosition + merge.rowSpan).reduce((height, item) => height + item.size, 0)
                 : rowHeight
-              const text = overlay ? String(overlay.value ?? '') : previewCellText(cell)
+              const codeColumn = mappingMode && mapping.boqCode && previewColumnLetter(column) === mapping.boqCode
+              const text = overlay ? String(overlay.value ?? '') : mappedPreviewText(cell, codeColumn)
               const matchIndex = matchesByAddress.get(`${merge?.sourceRow ?? rowNumber}:${merge?.sourceColumn ?? column}`)
               const match = matchIndex !== undefined
               const style = cellStyle(cell?.style, zoom)

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import { buildBoqImportPlan } from './boqImportPlan.js'
-import { createSheetRecord } from '../../domain/normalization.js'
+import { createBlankRow, createSheetRecord } from '../../domain/normalization.js'
 import { NUMERIC_ABSOLUTE_LIMIT } from '../../domain/constants.js'
 import { buildBoqSampleRows, columnLetterToNumber, getSelectedBoqWorksheet, normalizeBoqMapping, validateBoqRange } from './boqWorkbookParse.js'
 
@@ -27,6 +27,9 @@ test('column letters, mapping and inclusive range validation are explicit', () =
   assert.deepEqual(normalizeBoqMapping({ boqCode: 'a', boqQty: 'c' }).boqQty, 'C')
   assert.throws(() => normalizeBoqMapping({ boqCode: 'A', boqQty: 'A' }), /different Excel column/)
   assert.throws(() => validateBoqRange(2, 10002), /10,000/)
+  assert.deepEqual(validateBoqRange(1048576, 1048576), { firstRow: 1048576, lastRow: 1048576 })
+  assert.throws(() => validateBoqRange(1048577, 1048577), /Excel rows cannot extend/)
+  assert.throws(() => validateBoqRange(1048576, 1048577), /Excel rows cannot extend/)
 })
 
 test('worksheet sample selection requires an explicit choice and reads numeric columns without creating cells', () => {
@@ -84,6 +87,32 @@ test('plan retains duplicate identities, exact quantities, text IDs, and skipped
   assert.equal(plan.reportItemText[plan.rows[1].sourceItemId].remark, 'A')
   assert.equal(plan.references[0].excelRow, 2)
   assert.deepEqual(plan.reasonCounts, { missingCode: 2, invalidQuantity: 3 })
+})
+
+test('non-replacement import plan retains unit-only rows while replacement intentionally clears them', () => {
+  const workbook = new ExcelJS.Workbook()
+  const worksheet = workbook.addWorksheet('BOQ')
+  worksheet.addRow(['Code', 'Quantity'])
+  worksheet.addRow(['NEW-ITEM', 3])
+  const targetSheet = createSheetRecord('project', 'Sheet 1', 0)
+  const unitOnlyRow = { ...createBlankRow(), id: 'unit-only-row', unit: 'm²' }
+  targetSheet.data.rows = [unitOnlyRow]
+  const args = {
+    workbook,
+    worksheetIndex: 0,
+    firstRow: 2,
+    lastRow: 2,
+    columns: { boqCode: 'A', boqQty: 'B' },
+    targetSheet,
+  }
+
+  const appendPlan = buildBoqImportPlan(args)
+  assert.equal(appendPlan.candidateSheet.data.rows.length, 2)
+  assert.deepEqual(appendPlan.candidateSheet.data.rows[0], unitOnlyRow)
+
+  const replacePlan = buildBoqImportPlan({ ...args, replace: true })
+  assert.equal(replacePlan.candidateSheet.data.rows.length, 1)
+  assert.equal(replacePlan.candidateSheet.data.rows[0].boqCode, 'NEW-ITEM')
 })
 
 test('optional text limit and ambiguous numeric code block the whole batch', () => {

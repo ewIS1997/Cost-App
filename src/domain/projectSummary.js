@@ -49,11 +49,7 @@ export function summarizeProject(sheets = [], unassignedItems = []) {
       if (row.override !== null) { sheetOverriddenCount += 1; overriddenCount += 1 }
     }
 
-    const boqGroups = [...groups.values()].sort((a, b) => {
-      if (!a.code) return 1
-      if (!b.code) return -1
-      return a.code.localeCompare(b.code, undefined, { numeric: true, sensitivity: 'base' })
-    })
+    const boqGroups = [...groups.values()]
     total += sheetTotal
     return { id: sheet.id, name: sheet.name, total: sheetTotal, rowCount: sheetRowCount, missingCostCount: sheetMissingCostCount, missingQuantityCount: sheetMissingQuantityCount, overriddenCount: sheetOverriddenCount, incompleteCount: sheetIncompleteCount, boqGroups }
   })

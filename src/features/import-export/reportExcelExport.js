@@ -1,6 +1,6 @@
-import { getRowDerivedValues } from '../../domain/calculations.js'
 import { normalizeBoqCode } from '../../domain/normalization.js'
 import { summarizeProject } from '../../domain/projectSummary.js'
+import { createReportDetailRows } from '../../domain/reportDetailRows.js'
 import { createProjectSummaryRows } from '../../domain/reportRows.js'
 
 const SUMMARY_HEADERS = ['Sheet Number', 'BOQ Code', 'Description', 'BOQ Qty', 'Unit', 'Unit Cost', 'Total Cost', '% of Project', 'Remark']
@@ -122,11 +122,11 @@ export async function createReportWorkbook({ projectName, sheets = [], unassigne
   totalRow.font = { bold: true }
   totalRow.getCell(7).numFmt = MONEY_FORMAT
 
-  const detailData = sheets.flatMap((sheet) => (sheet.data?.rows ?? []).map((row) => {
-    const derived = getRowDerivedValues(row)
-    return [sheet.name, normalizeBoqCode(row.boqCode), row.resource ?? '', row.cqbi ?? null, row.unit ?? '', row.cr ?? null, row.rate ?? null,
+  const detailRows = createReportDetailRows(sheets, unassignedItems)
+  const detailData = detailRows.map(({ sheet, boqCode, row, derived }) => {
+    return [sheet, normalizeBoqCode(boqCode), row.resource ?? '', row.cqbi ?? null, row.unit ?? '', row.cr ?? null, row.rate ?? null,
       derived.cost ?? null, row.override ?? null, derived.usedCost ?? null, row.boqQty ?? null, derived.totalCost ?? null, row.remark ?? '']
-  }))
+  })
   addStyledTable(workbook, 'Resource Detail', DETAIL_HEADERS, detailData, [28, 20, 40, 14, 12, 14, 16, 16, 16, 16, 14, 16, 40], [4, 6, 11], [7, 8, 9, 10, 12])
 
   if (includeImages) await addReportImages(workbook, attachments, summaryRows)
@@ -143,5 +143,5 @@ export async function exportReportToExcel(options) {
   link.download = `${safeReportFilePart(options.projectName)}-Reports.xlsx`
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 0)
-  return { summaryCount: createProjectSummaryRows(options.sheets, options.unassignedItems).length, detailCount: (options.sheets ?? []).reduce((count, sheet) => count + (sheet.data?.rows?.length ?? 0), 0) }
+  return { summaryCount: createProjectSummaryRows(options.sheets, options.unassignedItems).length, detailCount: createReportDetailRows(options.sheets, options.unassignedItems).length }
 }

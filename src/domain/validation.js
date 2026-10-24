@@ -166,20 +166,24 @@ export function validateBackupAttachments(attachments, projects, sheets) {
   return errors
 }
 export function validateProjectBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||![1,2,3,4,5,6,7,8].includes(backup.schemaVersion)) return ['Unsupported project backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||![1,2,3,4,5,6,7,8,9].includes(backup.schemaVersion)) return ['Unsupported project backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
   errors.push(...validateProject(backup.project,backup.sheets)); errors.push(...validateAssemblies(own(backup,'assemblies')?backup.assemblies:[],backup.project?.id)); errors.push(...validateBackupAttachments(backup.attachments,[backup.project],backup.sheets));
   if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, [backup.project], backup.schemaVersion))
-  if (backup.schemaVersion >= 8) {
+  if (backup.schemaVersion === 8) {
     if (!own(backup, 'boqWorkbook')) errors.push('Project backup BOQ workbook field is missing.')
     if (backup.boqWorkbook != null) {
       errors.push(...validateBoqWorkbookBackup(backup.boqWorkbook, backup.project?.id))
     } else if ((backup.sheets ?? []).some((sheet) => sheet.data.rows.some((row) => row.sourceItemId)) || backup.project?.unassignedItems?.some((item) => item.sourceItemId || item.rows?.some((row) => row.sourceItemId))) errors.push('Imported items cannot be backed up without their original BOQ workbook.')
   }
+  if (backup.schemaVersion >= 9) {
+    if (!Array.isArray(backup.boqWorkbooks)) errors.push('Project backup BOQ workbooks must be an array.')
+    else errors.push(...validateSheetOwnedBoqBackups(backup.boqWorkbooks, [backup.project], backup.sheets ?? [], new Set((backup.sheets ?? []).map((sheet) => sheet.id))))
+  }
   return errors
 }
 export function validateAllProjectsBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||![1,2,3,4,5,6,7,8].includes(backup.schemaVersion)) return ['Unsupported all-projects backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||![1,2,3,4,5,6,7,8,9].includes(backup.schemaVersion)) return ['Unsupported all-projects backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
   const projects=backup.projects; const sheets=backup.sheets; const assemblies=own(backup,'assemblies')?backup.assemblies:[]
   if (!Array.isArray(projects)||!Array.isArray(sheets)||!Array.isArray(assemblies)) return errors.concat(['Backup projects, sheets, and assemblies must be arrays.'])
@@ -190,20 +194,54 @@ export function validateAllProjectsBackup(backup) {
   if(projects.every((project)=>typeof project?.routeSlug==='string')) errors.push(...validateProjectRouteIdentities(projects))
   for(const assembly of assemblies){if(assembly?.id&&assemblyIds.has(assembly.id))errors.push(`Duplicate assembly id "${assembly.id}" in all-projects backup.`);if(assembly?.id)assemblyIds.add(assembly.id)}
   errors.push(...validateSettings(backup.settings)); errors.push(...validateBackupAttachments(backup.attachments,projects,sheets));
-  if (backup.schemaVersion >= 8) {
+  if (backup.schemaVersion === 8) {
     if (!Array.isArray(backup.boqWorkbooks)) errors.push('Backup BOQ workbooks must be an array.')
     else {
       const owners = new Set()
       for (const record of backup.boqWorkbooks) {
         const projectId = record?.metadata?.projectId
-        if (owners.has(projectId)) errors.push(`Project ${projectId} has multiple original BOQ workbooks.`)
+        if (!projectIds.has(projectId) || owners.has(projectId)) errors.push(`Project ${projectId} has invalid or duplicate original BOQ ownership.`)
         owners.add(projectId)
         errors.push(...validateBoqWorkbookBackup(record, projectId))
       }
-      for (const project of projects) if ((sheets.some((sheet) => sheet.projectId === project.id && sheet.data.rows.some((row) => row.sourceItemId)) || project.unassignedItems?.some((item) => item.sourceItemId || item.rows?.some((row) => row.sourceItemId))) && !owners.has(project.id)) errors.push(`Project ${project.id} has imported items but no BOQ workbook.`)
     }
   }
+  if (backup.schemaVersion >= 9) {
+    if (!Array.isArray(backup.boqWorkbooks)) errors.push('Backup BOQ workbooks must be an array.')
+    else errors.push(...validateSheetOwnedBoqBackups(backup.boqWorkbooks, projects, sheets, sheetIds))
+  }
   if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, projects, backup.schemaVersion))
+  return errors
+}
+
+function validateSheetOwnedBoqBackups(records, projects, sheets, sheetIds) {
+  const errors = []
+  const projectById = new Map(projects.map((project) => [project.id, project]))
+  const sheetById = new Map(sheets.map((sheet) => [sheet.id, sheet]))
+  const owners = new Set(), workbookIds = new Set(), references = new Map()
+  for (const record of records) {
+    const metadata = record?.metadata
+    const projectId = metadata?.projectId
+    const sheetId = metadata?.sheetId
+    const ownerKey = `${projectId}:${sheetId}`
+    if (!projectById.has(projectId) || !sheetIds.has(sheetId) || sheetById.get(sheetId)?.projectId !== projectId || owners.has(ownerKey)) errors.push(`Project ${projectId} has invalid or duplicate worksheet BOQ ownership.`)
+    if (metadata?.workbookId && workbookIds.has(metadata.workbookId)) errors.push('Backup BOQ workbook IDs must be unique.')
+    owners.add(ownerKey)
+    if (metadata?.workbookId) workbookIds.add(metadata.workbookId)
+    errors.push(...validateBoqWorkbookBackup(record, projectId))
+    for (const reference of Array.isArray(metadata?.references) ? metadata.references : []) {
+      if (references.has(reference.sourceItemId)) errors.push(`Imported source item ${reference.sourceItemId} is referenced by multiple workbooks.`)
+      else references.set(reference.sourceItemId, { projectId, sheetId })
+    }
+  }
+  const assertSameProject = (sourceItemId, projectId) => {
+    if (references.get(sourceItemId)?.projectId !== projectId) errors.push(`Imported item ${sourceItemId} has no original workbook reference in project ${projectId}.`)
+  }
+  for (const sheet of sheets) for (const row of sheet.data?.rows ?? []) if (row.sourceItemId) assertSameProject(row.sourceItemId, sheet.projectId)
+  for (const project of projects) for (const item of project.unassignedItems ?? []) {
+    if (item.sourceItemId) assertSameProject(item.sourceItemId, project.id)
+    for (const row of item.rows ?? []) if (row.sourceItemId) assertSameProject(row.sourceItemId, project.id)
+  }
   return errors
 }
 

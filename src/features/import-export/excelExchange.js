@@ -1,11 +1,9 @@
 import * as XLSX from 'xlsx'
 import { getRowDerivedValues } from '../../domain/calculations.js'
+import { toExcelArithmeticExpression } from '../../domain/arithmetic.js'
 import { EXCEL_IMPORT_LIMIT } from '../../domain/constants.js'
 import { createBlankRow, normalizeBoqCode, normalizeResourceText, normalizeText, parseNumeric } from '../../domain/normalization.js'
-
-const HEADERS = [
-  'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override', 'Used Cost', 'BOQ Qty', 'Total Cost', 'Remark',
-]
+import { createProjectSummaryRows } from '../../domain/reportRows.js'
 
 const HEADER_ALIASES = {
   boqCode: ['boqcode', 'boqitem', 'boqitemcode', 'itemcode'],
@@ -29,84 +27,225 @@ function safeFilePart(value) {
   return clean || 'Cost-Load'
 }
 
-const EXCEL_COLORS = {
-  header: 'FF17324D',
-  white: 'FFFFFFFF',
-  itemFills: ['FFF1F6FB', 'FFFAF7EF'],
-  itemCodeFills: ['FFDCEBFA', 'FFF2E9D8'],
-  blankCode: 'FFF5F6F7',
-  calculated: 'FFEAF0F4',
-  border: 'FF9AAAB8',
-  text: 'FF243447',
-  mutedText: 'FF526477',
+const SUMMARY_HEADERS = ['BQ Code', 'BQ Item Description', 'Unit Price', 'Total Price', 'Remark', 'BOQ Quantity']
+const RESOURCE_HEADERS = ['Resource Name', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override Cost', 'Used Cost', 'Total Cost']
+const WIDTHS = [32, 36, 20, 20, 42, 18, 20, 20, 20]
+const SUMMARY_COLUMN = { unitPrice: 3, totalPrice: 4, quantity: 6 }
+const RESOURCE_COLUMN = { cqbi: 2, cr: 4, rate: 5, cost: 6, override: 7, usedCost: 8, totalCost: 9, quantity: 10 }
+const QUANTITY_FORMAT = '#,##0.########;[Red]-#,##0.########;0'
+const MONEY_FORMAT = '#,##0.00;[Red]-#,##0.00;0.00'
+const RESOURCE_NUMBER_FORMAT = QUANTITY_FORMAT
+const MAX_TEXT_LINES_PER_ROW = 23
+const TEXT_LINE_HEIGHT = 16
+const COLORS = {
+  summary: 'FF17324D', detail: 'FF0D6B72', white: 'FFFFFFFF', text: 'FF243447',
+  band: 'FFF4F8F9', border: 'FFD8E3E8', input: 'FFF0F7FB', calculated: 'FFE8F3F2', snapshot: 'FFF1F3F5',
+}
+const CELL_BORDER = { style: 'thin', color: { argb: COLORS.border } }
+const SUMMARY_OUTLINE = { style: 'medium', color: { argb: COLORS.summary } }
+const RESOURCE_DIVIDER = { style: 'medium', color: { argb: COLORS.detail } }
+
+function borderRow(row, count, { summaryTop = false, summaryBottom = false, resourceBottom = false, summarySides = false } = {}) {
+  for (let column = 1; column <= count; column += 1) {
+    row.getCell(column).border = {
+      top: summaryTop ? SUMMARY_OUTLINE : CELL_BORDER,
+      bottom: summaryBottom ? SUMMARY_OUTLINE : resourceBottom ? RESOURCE_DIVIDER : CELL_BORDER,
+      left: summarySides && column === 1 ? SUMMARY_OUTLINE : CELL_BORDER,
+      right: summarySides && column === count ? SUMMARY_OUTLINE : CELL_BORDER,
+    }
+  }
 }
 
-const HEADER_FONT = { name: 'Aptos', size: 10, bold: true, color: { argb: EXCEL_COLORS.white } }
-const ITEM_TOP_BORDER = { style: 'medium', color: { argb: EXCEL_COLORS.border } }
-const NUMBER_FORMAT = '#,##0.########;[Red]-#,##0.########;0'
-const CALCULATED_NUMBER_FORMAT = '#,##0.00;[Red]-#,##0.00;0.00'
-const INSTRUCTIONS = [
-  'BOQ Cost Load Excel template',
-  'Enter or edit data on the BOQ Template sheet, then import this workbook back into the application.',
-  'BOQ Qty belongs to each resource row. Editing it changes only that row.',
-  'Enter the same BOQ Qty on resource rows when they should use the same item quantity.',
-  'A numeric zero is valid. Cost, Used Cost, and Total Cost are derived; edits to those formulas are ignored on import.',
-  'Completely empty rows are ignored during import.',
-  'BOQ items are grouped with alternating light row fills. A bold top border marks each new item; calculated columns are shaded.',
-]
-
-function excelFormula(formula, value) {
-  return { formula, result: typeof value === 'number' && Number.isFinite(value) ? value : '' }
+function itemKey(row) {
+  return row.sourceItemId ? `import:${row.sourceItemId}` : `legacy:${normalizeBoqCode(row.boqCode)}`
 }
 
-function excelInputValue(row, key) {
-  const expression = row.expressions?.[key]
-  return expression
-    ? excelFormula(expression.trim().replace(/^=/, ''), row[key])
-    : row[key]
+function hasResourceLoading(row) {
+  return Boolean(String(row.resource ?? '').trim() || String(row.unit ?? '').trim())
+    || [row.cqbi, row.cr, row.rate, row.override].some((value) => value !== null && value !== undefined)
 }
 
-function styleBoqRows(worksheet, rows, excelRowsById) {
-  let groupCode = ''
-  let groupIndex = -1
+function buildSections(sheet) {
+  const rowsByItem = new Map()
+  for (const row of sheet.data.rows) {
+    const key = itemKey(row)
+    const rows = rowsByItem.get(key) ?? []
+    if (hasResourceLoading(row)) rows.push(row)
+    rowsByItem.set(key, rows)
+  }
+  return createProjectSummaryRows([sheet]).map((summary) => ({
+    summary,
+    rows: rowsByItem.get(summary.sourceItemId ? `import:${summary.sourceItemId}` : `legacy:${summary.boqCode}`) ?? [],
+  }))
+}
 
-  rows.forEach((row) => {
-    const excelRow = excelRowsById.get(row.id)
-    const code = normalizeBoqCode(row.boqCode)
-    const startsGroup = Boolean(code && code !== groupCode)
+function styleHeader(row, count, color) {
+  row.height = 30
+  for (let column = 1; column <= count; column += 1) {
+    const cell = row.getCell(column)
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: color } }
+    cell.font = { name: 'Aptos', size: 10, bold: true, color: { argb: COLORS.white } }
+    cell.alignment = { vertical: 'middle', wrapText: true }
+  }
+  borderRow(row, count, color === COLORS.summary ? { summaryTop: true, summarySides: true } : { resourceBottom: true })
+}
 
-    if (startsGroup) {
-      groupCode = code
-      groupIndex += 1
-    } else if (!code) {
-      groupCode = ''
+function styleValues(row, count, banded = false) {
+  row.height = 28
+  for (let column = 1; column <= count; column += 1) {
+    const cell = row.getCell(column)
+    cell.font = { name: 'Aptos', size: 10, color: { argb: COLORS.text } }
+    cell.alignment = { vertical: 'top', wrapText: true, horizontal: typeof cell.value === 'number' ? 'right' : 'left' }
+    if (banded) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.band } }
+  }
+  borderRow(row, count)
+}
+
+function shadeCell(cell, color, bold = false) {
+  cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: color } }
+  if (bold) cell.font = { name: 'Aptos', size: 10, bold: true, color: { argb: COLORS.text } }
+}
+
+function setCalculatedCell(cell, formula, cachedValue) {
+  cell.value = { formula, result: typeof cachedValue === 'number' && Number.isFinite(cachedValue) ? cachedValue : '' }
+  cell.alignment = { vertical: 'top', horizontal: 'right', wrapText: true }
+  shadeCell(cell, COLORS.calculated, true)
+}
+
+function excelNumericInput(row, field) {
+  const expression = row.expressions?.[field]
+  if (expression === undefined) return row[field] ?? null
+  const converted = typeof expression === 'string' && expression.length <= 256
+    ? toExcelArithmeticExpression(expression) : { error: 'Invalid stored equation.' }
+  if (converted.error || converted.value !== row[field]) {
+    throw new Error(`BQ ${normalizeBoqCode(row.boqCode) || '(unassigned)'}, resource ${row.resource || row.id}, ${field}: stored equation does not match its numeric value or cannot be exported.`)
+  }
+  return { formula: converted.formula, result: row[field] }
+}
+
+function wrappedTextLines(value, charactersPerLine) {
+  return String(value ?? '').split('\n').flatMap((line) => {
+    const characters = Array.from(line)
+    if (!characters.length) return ['']
+    const lines = []
+    for (let index = 0; index < characters.length; index += charactersPerLine) {
+      lines.push(characters.slice(index, index + charactersPerLine).join(''))
     }
-
-    const tintIndex = groupIndex % EXCEL_COLORS.itemFills.length
-    const blankCodeRow = !code
-    const itemFill = blankCodeRow ? EXCEL_COLORS.blankCode : EXCEL_COLORS.itemFills[tintIndex]
-
-    for (let column = 1; column <= HEADERS.length; column += 1) {
-      const cell = worksheet.getCell(excelRow, column)
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: [7, 9, 11].includes(column) ? EXCEL_COLORS.calculated : itemFill } }
-      cell.font = { name: 'Aptos', size: 10, color: { argb: EXCEL_COLORS.text } }
-      cell.alignment = { vertical: 'middle', horizontal: [3, 5, 6, 7, 8, 9, 10, 11].includes(column) ? 'right' : 'left', wrapText: [2, 12].includes(column) }
-      if ([3, 5, 6, 8, 10].includes(column)) cell.numFmt = NUMBER_FORMAT
-      if ([7, 9, 11].includes(column)) {
-        cell.numFmt = CALCULATED_NUMBER_FORMAT
-        cell.font = { name: 'Aptos', size: 10, color: { argb: EXCEL_COLORS.mutedText } }
-      }
-      if (startsGroup) cell.border = { top: ITEM_TOP_BORDER }
-    }
-
-    const codeCell = worksheet.getCell(excelRow, 1)
-    if (code) {
-      codeCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EXCEL_COLORS.itemCodeFills[tintIndex] } }
-      codeCell.font = { name: 'Aptos', size: 10, bold: startsGroup, color: { argb: EXCEL_COLORS.text } }
-    }
-
-    worksheet.getRow(excelRow).height = 20
+    return lines
   })
+}
+
+function addTextContinuationRows(worksheet, descriptionLines, remarkLines) {
+  const count = Math.max(descriptionLines.length, remarkLines.length)
+  let lastRow = null
+  for (let start = MAX_TEXT_LINES_PER_ROW; start < count; start += MAX_TEXT_LINES_PER_ROW) {
+    const description = descriptionLines.slice(start, start + MAX_TEXT_LINES_PER_ROW)
+    const remark = remarkLines.slice(start, start + MAX_TEXT_LINES_PER_ROW)
+    const row = worksheet.addRow([
+      description.length ? 'Description continued' : '', description.join('\n'), '',
+      remark.length ? 'Remark continued' : '', remark.join('\n'),
+    ])
+    styleValues(row, SUMMARY_HEADERS.length, true)
+    row.height = Math.max(28, TEXT_LINE_HEIGHT * Math.max(description.length, remark.length) + 8)
+    row.getCell(1).font = { name: 'Aptos', size: 10, italic: true, color: { argb: COLORS.text } }
+    row.getCell(4).font = { name: 'Aptos', size: 10, italic: true, color: { argb: COLORS.text } }
+    borderRow(row, SUMMARY_HEADERS.length, { summarySides: true })
+    lastRow = row
+  }
+  return lastRow
+}
+
+function writeSection(worksheet, { summary, rows }, index) {
+  styleHeader(worksheet.addRow(SUMMARY_HEADERS), SUMMARY_HEADERS.length, COLORS.summary)
+  const summaryRow = worksheet.addRow([summary.boqCode || 'Unassigned', summary.description ?? '', null,
+    null, summary.remark ?? '', summary.boqQty ?? null])
+  styleValues(summaryRow, SUMMARY_HEADERS.length, true)
+  summaryRow.getCell(1).font = { name: 'Aptos', size: 11, bold: true, color: { argb: COLORS.summary } }
+  const descriptionLines = wrappedTextLines(summary.description, 34)
+  const remarkLines = wrappedTextLines(summary.remark, 40)
+  summaryRow.height = Math.max(28, TEXT_LINE_HEIGHT * Math.min(MAX_TEXT_LINES_PER_ROW, Math.max(descriptionLines.length, remarkLines.length)) + 8)
+  for (const column of [SUMMARY_COLUMN.unitPrice, SUMMARY_COLUMN.totalPrice]) summaryRow.getCell(column).numFmt = MONEY_FORMAT
+  const quantityCell = summaryRow.getCell(SUMMARY_COLUMN.quantity)
+  quantityCell.numFmt = QUANTITY_FORMAT
+  shadeCell(quantityCell, COLORS.snapshot)
+  borderRow(summaryRow, SUMMARY_HEADERS.length, { summarySides: true })
+  const lastTextRow = addTextContinuationRows(worksheet, descriptionLines, remarkLines)
+  borderRow(lastTextRow ?? summaryRow, SUMMARY_HEADERS.length, { summaryBottom: true, summarySides: true })
+
+  styleHeader(worksheet.addRow(RESOURCE_HEADERS), RESOURCE_HEADERS.length, COLORS.detail)
+  const firstResourceRow = worksheet.rowCount + 1
+  rows.forEach((resource, rowIndex) => {
+    const derived = getRowDerivedValues(resource)
+    const line = worksheet.addRow([resource.resource ?? '', excelNumericInput(resource, 'cqbi'), resource.unit ?? '', excelNumericInput(resource, 'cr'),
+      excelNumericInput(resource, 'rate'), null, excelNumericInput(resource, 'override'), null, null, excelNumericInput(resource, 'boqQty')])
+    styleValues(line, RESOURCE_HEADERS.length, (index + rowIndex) % 2 === 0)
+    for (const column of [RESOURCE_COLUMN.cqbi, RESOURCE_COLUMN.cr]) line.getCell(column).numFmt = QUANTITY_FORMAT
+    for (const column of [RESOURCE_COLUMN.rate, RESOURCE_COLUMN.cost, RESOURCE_COLUMN.override, RESOURCE_COLUMN.usedCost, RESOURCE_COLUMN.totalCost]) {
+      line.getCell(column).numFmt = RESOURCE_NUMBER_FORMAT
+    }
+    for (const column of [RESOURCE_COLUMN.cqbi, RESOURCE_COLUMN.cr, RESOURCE_COLUMN.rate, RESOURCE_COLUMN.override]) {
+      const cell = line.getCell(column)
+      shadeCell(cell, COLORS.input)
+      cell.alignment = { vertical: 'top', horizontal: 'right', wrapText: true }
+    }
+    const number = line.number
+    setCalculatedCell(line.getCell(RESOURCE_COLUMN.cost), `IF(COUNT(B${number},D${number},E${number})=3,B${number}*D${number}*E${number},"")`, derived.cost)
+    setCalculatedCell(line.getCell(RESOURCE_COLUMN.usedCost), `IF(ISNUMBER(G${number}),G${number},IF(ISNUMBER(F${number}),F${number},""))`, derived.usedCost)
+    setCalculatedCell(line.getCell(RESOURCE_COLUMN.totalCost), `IF(AND(ISNUMBER(H${number}),ISNUMBER(J${number})),H${number}*J${number},"")`, derived.totalCost)
+  })
+  const totalPriceFormula = rows.length ? `SUM(I${firstResourceRow}:I${worksheet.rowCount})` : 'SUM(0)'
+  const summaryNumber = summaryRow.number
+  setCalculatedCell(summaryRow.getCell(SUMMARY_COLUMN.totalPrice), totalPriceFormula, summary.totalCost)
+  setCalculatedCell(summaryRow.getCell(SUMMARY_COLUMN.unitPrice),
+    `IF(AND(ISNUMBER(F${summaryNumber}),F${summaryNumber}<>0),D${summaryNumber}/F${summaryNumber},"")`, summary.unitCost)
+}
+
+function imagesByItem(sections, rows, attachments) {
+  const sectionKeys = new Set(sections.map(({ summary }) => summary.sourceItemId ? `import:${summary.sourceItemId}` : `legacy:${summary.boqCode}`))
+  const rowsById = new Map(rows.map((row) => [row.id, row]))
+  const sectionKeysByCode = new Map()
+  for (const { summary } of sections) {
+    const code = normalizeBoqCode(summary.boqCode)
+    if (!code) continue
+    const keys = sectionKeysByCode.get(code) ?? []
+    keys.push(summary.sourceItemId ? `import:${summary.sourceItemId}` : `legacy:${code}`)
+    sectionKeysByCode.set(code, keys)
+  }
+  const images = new Map()
+  for (const attachment of attachments) {
+    const code = normalizeBoqCode(attachment.boqCode)
+    const candidates = sectionKeysByCode.get(code) ?? []
+    if (!candidates.length) continue
+    const owners = new Set((attachment.itemRowIds ?? []).map((id) => rowsById.get(id))
+      .filter((row) => row && normalizeBoqCode(row.boqCode) === code)
+      .map(itemKey).filter((key) => sectionKeys.has(key)))
+    const key = owners.size === 1 ? [...owners][0] : owners.size === 0 && candidates.length === 1 ? candidates[0] : null
+    if (!key) throw new Error(`Images for BQ ${code} cannot be assigned to one item. Resolve the ambiguous image ownership before exporting.`)
+    const group = images.get(key) ?? []
+    group.push(attachment)
+    images.set(key, group)
+  }
+  for (const group of images.values()) group.sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+  return images
+}
+
+async function writeItemImages(workbook, worksheet, images) {
+  const slotWidths = [WIDTHS.slice(0, 4), WIDTHS.slice(4)].map((columns) => columns.reduce((sum, width) => sum + width * 7, -18))
+  for (let index = 0; index < images.length; index += 2) {
+    const gallery = worksheet.addRow([])
+    gallery.height = 96
+    for (let slot = 0; slot < 2 && index + slot < images.length; slot += 1) {
+      const image = images[index + slot]
+      if (!image.blob) throw new Error(`Image ${image.boqCode} is unavailable for Excel export.`)
+      const bytes = new Uint8Array(await image.blob.arrayBuffer())
+      const imageId = workbook.addImage({ buffer: bytes, extension: image.mimeType === 'image/png' ? 'png' : 'jpeg' })
+      const width = Math.max(1, Number(image.width) || 240)
+      const height = Math.max(1, Number(image.height) || 160)
+      const scale = Math.min(slotWidths[slot] / width, 120 / height, 1)
+      worksheet.addImage(imageId, { tl: { col: slot === 0 ? 0 : 4, row: gallery.number - 1 },
+        ext: { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) }, editAs: 'oneCell' })
+    }
+  }
 }
 
 export async function createCostLoadWorkbook(projectName, sheet, ExcelJSModule, attachments = []) {
@@ -118,70 +257,15 @@ export async function createCostLoadWorkbook(projectName, sheet, ExcelJSModule, 
   workbook.title = `${projectName} — ${sheet.name}`
   workbook.calcProperties = { calcMode: 'auto', fullCalcOnLoad: true, forceFullCalc: true }
 
-  const worksheet = workbook.addWorksheet('BOQ Template', {
-    views: [{ state: 'frozen', ySplit: 1 }],
-    properties: { defaultRowHeight: 20 },
-  })
-  worksheet.addRow(HEADERS)
-  worksheet.getRow(1).height = 30
-  worksheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: HEADERS.length } }
-  worksheet.columns = HEADERS.map((header, index) => ({ header, width: Math.max(10, Math.round((sheet.data.columnWidths[index] ?? 105) / 7)) }))
-
-  worksheet.getRow(1).eachCell((cell) => {
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EXCEL_COLORS.header } }
-    cell.font = HEADER_FONT
-    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true }
-    cell.border = { bottom: { style: 'medium', color: { argb: EXCEL_COLORS.border } } }
-  })
-
-  const lastRowByCode = new Map()
-  const attachmentsByCode = new Map()
-  for(const [index,row] of sheet.data.rows.entries()){const code=normalizeBoqCode(row.boqCode);if(code)lastRowByCode.set(code,index)}
-  for(const attachment of attachments){const code=normalizeBoqCode(attachment.boqCode);const group=attachmentsByCode.get(code)??[];group.push(attachment);attachmentsByCode.set(code,group)}
-  const excelRowsById = new Map()
-  const excelColumnWidths=worksheet.columns.map((column)=>(column.width??10)*7)
-  const imageSlotWidths=[excelColumnWidths.slice(0,6).reduce((sum,width)=>sum+width,0)-18,excelColumnWidths.slice(6).reduce((sum,width)=>sum+width,0)-18].map((width)=>Math.max(120,width))
-  for (const [index, row] of sheet.data.rows.entries()) {
-    const excelRow = worksheet.rowCount + 1
-    excelRowsById.set(row.id,excelRow)
-    const { cost, usedCost, totalCost } = getRowDerivedValues(row)
-    worksheet.addRow([
-      normalizeBoqCode(row.boqCode), row.resource, excelInputValue(row, 'cqbi'), row.unit, excelInputValue(row, 'cr'), excelInputValue(row, 'rate'),
-      excelFormula(`IF(OR(C${excelRow}="",E${excelRow}="",F${excelRow}=""),"",C${excelRow}*E${excelRow}*F${excelRow})`, cost),
-      excelInputValue(row, 'override'),
-      excelFormula(`IF(H${excelRow}<>"",H${excelRow},G${excelRow})`, usedCost),
-      excelInputValue(row, 'boqQty'),
-      excelFormula(`IF(OR(I${excelRow}="",J${excelRow}=""),"",I${excelRow}*J${excelRow})`, totalCost),
-      row.remark,
-    ])
-    const code=normalizeBoqCode(row.boqCode)
-    const itemImages=code&&lastRowByCode.get(code)===index?attachmentsByCode.get(code)??[]:[]
-    for(let imageIndex=0;imageIndex<itemImages.length;imageIndex+=2){
-      const galleryRow=worksheet.addRow([])
-      galleryRow.height=96
-      for(let slot=0;slot<2&&imageIndex+slot<itemImages.length;slot++){
-        const attachment=itemImages[imageIndex+slot]
-        if(!attachment.blob)throw new Error(`Image ${attachment.boqCode} is unavailable for Excel export.`)
-        const bytes=new Uint8Array(await attachment.blob.arrayBuffer())
-        const extension=attachment.mimeType==='image/png'?'png':'jpeg'
-        const imageId=workbook.addImage({buffer:bytes,extension})
-        const scale=Math.min(imageSlotWidths[slot]/attachment.width,120/attachment.height,1)
-        const width=Math.max(1,Math.round(attachment.width*scale)),height=Math.max(1,Math.round(attachment.height*scale))
-        worksheet.addImage(imageId,{tl:{col:slot===0?0:6,row:galleryRow.number-1},ext:{width,height},editAs:'oneCell'})
-      }
-    }
-  }
-  styleBoqRows(worksheet, sheet.data.rows, excelRowsById)
-  worksheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: Math.max(1, worksheet.rowCount), column: HEADERS.length } }
-
-  const instructions = workbook.addWorksheet('Instructions')
-  instructions.addRows(INSTRUCTIONS.map((text) => [text]))
-  instructions.getColumn(1).width = 112
-  instructions.getRow(1).height = 24
-  instructions.getCell('A1').font = { name: 'Aptos', size: 14, bold: true, color: { argb: EXCEL_COLORS.header } }
-  for (let row = 2; row <= INSTRUCTIONS.length; row += 1) {
-    instructions.getCell(row, 1).alignment = { wrapText: true, vertical: 'top' }
-    instructions.getRow(row).height = 24
+  const worksheet = workbook.addWorksheet('Cost Load', { views: [{ showGridLines: false }], properties: { defaultRowHeight: 20 } })
+  worksheet.columns = [...WIDTHS.map((width) => ({ width })), { width: 16, hidden: true }]
+  const sections = buildSections(sheet)
+  const images = imagesByItem(sections, sheet.data.rows, attachments)
+  for (const [index, section] of sections.entries()) {
+    if (index) worksheet.addRow([])
+    writeSection(worksheet, section, index)
+    const key = section.summary.sourceItemId ? `import:${section.summary.sourceItemId}` : `legacy:${section.summary.boqCode}`
+    await writeItemImages(workbook, worksheet, images.get(key) ?? [])
   }
 
   return workbook

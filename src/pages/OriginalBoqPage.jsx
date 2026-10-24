@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, BadgeCheck, Columns3, Eye, EyeOff, FileSpreadsheet, Filter, MessageSquareText, RotateCcw, Search, Tag, X, ZoomIn, ZoomOut } from 'lucide-react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
 import { useUiStore } from '../stores/uiStore.js'
 import { formatNumber } from '../domain/calculations.js'
@@ -24,14 +24,18 @@ const EMPTY_WORKSHEET_VIEW = Object.freeze({ filter: 'all', search: '', hiddenRa
 
 export function OriginalBoqPage() {
   const { projectRoute } = useParams()
+  const location = useLocation()
   const navigate = useNavigate()
   const project = useWorkspaceStore((state) => state.project)
+  const currentActiveSheetId = useWorkspaceStore((state) => state.activeSheetId)
+  const activeSheetId = location.state?.boqSheetId ?? currentActiveSheetId
   const sheets = useWorkspaceStore((state) => state.sheets)
   const saveStatus = useWorkspaceStore((state) => state.saveStatus)
   const [metadata, setMetadata] = useState(null)
   const [parsed, setParsed] = useState(null)
   const [worksheetIndex, setWorksheetIndex] = useState('')
   const [worksheet, setWorksheet] = useState(null)
+  const [loadedWorksheetIndex, setLoadedWorksheetIndex] = useState('')
   const [loadingWorkbook, setLoadingWorkbook] = useState(true)
   const [loadingWorksheet, setLoadingWorksheet] = useState(false)
   const [error, setError] = useState('')
@@ -44,6 +48,7 @@ export function OriginalBoqPage() {
   const [columnSearch, setColumnSearch] = useState('')
   const [jumpColumnDraft, setJumpColumnDraft] = useState('')
   const [jumpColumn, setJumpColumn] = useState(null)
+  const jumpRequestId = useRef(0)
   const [viewError, setViewError] = useState('')
   const [searchByWorksheet, setSearchByWorksheet] = useState({})
   const [settledSearch, setSettledSearch] = useState('')
@@ -72,7 +77,7 @@ export function OriginalBoqPage() {
       ? { ...cell, value: `${formatNumber(cell.value, { decimals: 2 })}${currencyLabel ? ` ${currencyLabel}` : ''}` }
       : cell,
   ])), [livePreview.cells, currencyLabel])
-  const storageKey = worksheetIndex === '' ? null : originalBoqViewStorageKey(project?.id, worksheetIndex)
+  const storageKey = worksheetIndex === '' ? null : originalBoqViewStorageKey(project?.id, worksheetIndex, metadata?.workbookId)
   const defaultView = useMemo(() => createOriginalBoqDefaultView({ metadata, worksheetIndex, emptyView: EMPTY_WORKSHEET_VIEW }), [metadata, worksheetIndex])
   const storedView = useMemo(() => {
     return storageKey ? readOriginalBoqView(storageKey, defaultView) : null
@@ -185,14 +190,14 @@ export function OriginalBoqPage() {
 
   function resetCurrentView() {
     if (storageKey) clearOriginalBoqView(storageKey)
-    updateCurrentView({ ...EMPTY_WORKSHEET_VIEW })
+    updateCurrentView({ ...defaultView })
     setViewRevision((revision) => revision + 1)
     setFilterColumn(null)
     setViewError('')
     setRowRangeDraft('')
     setHideRangeDraft('')
     setHeaderError('')
-    setHeaderRowDraft({ worksheet: String(worksheetIndex), value: '' })
+    setHeaderRowDraft({ worksheet: String(worksheetIndex), value: defaultView.headerRow ? String(defaultView.headerRow) : '' })
     setSmartSearch('')
     setSettledSearch('')
     setSettledSearchSheet(String(worksheetIndex))
@@ -235,7 +240,7 @@ export function OriginalBoqPage() {
     try {
       const column = parseExcelColumn(jumpColumnDraft, worksheet?.columnCount ?? 0)
       updateCurrentView({ hiddenColumns: currentView.hiddenColumns.filter((hidden) => hidden !== column) })
-      setJumpColumn(column)
+      setJumpColumn({ column, requestId: ++jumpRequestId.current })
       setJumpColumnDraft('')
       setOpenPanel('')
     } catch (cause) { setViewError(cause.message) }
@@ -247,13 +252,14 @@ export function OriginalBoqPage() {
       setError('')
       setParsed(null)
       setWorksheet(null)
+      setLoadedWorksheetIndex('')
       setMetadata(null)
       setWorksheetIndex('')
       try {
-        const savedMetadata = await loadBoqWorkbookMetadata(project.id)
-        if (!savedMetadata) throw new Error('No original BOQ is saved for this project. Upload an original BOQ from Cost Load first.')
+        const savedMetadata = await loadBoqWorkbookMetadata(project.id, activeSheetId)
+        if (!savedMetadata) throw new Error('No original BOQ is saved for this worksheet. Upload an original BOQ from Cost Load first.')
         if (alive) setMetadata(savedMetadata)
-        const blob = await loadBoqWorkbookBlob(project.id)
+        const blob = await loadBoqWorkbookBlob(project.id, activeSheetId)
         if (!blob) throw new Error('The saved original workbook is unavailable. Return to Cost Load and check the BOQ backup.')
         const fileName = savedMetadata.fileName || 'Original BOQ.xlsx'
         const file = new File([blob], fileName, { type: blob.type || savedMetadata.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
@@ -269,18 +275,22 @@ export function OriginalBoqPage() {
     }
     if (project?.id) void loadOriginal()
     return () => { alive = false }
-  }, [project?.id])
+  }, [project?.id, activeSheetId])
 
   useEffect(() => {
     let alive = true
     async function loadWorksheet() {
       setWorksheet(null)
+      setLoadedWorksheetIndex('')
       setWorksheetError('')
       if (!parsed || worksheetIndex === '') return
       setLoadingWorksheet(true)
       try {
-        const next = await parsed.loadPreviewWorksheet(Number(worksheetIndex))
-        if (alive) setWorksheet(next)
+        const next = await parsed.loadOriginalWorksheet(Number(worksheetIndex))
+        if (alive) {
+          setWorksheet(next)
+          setLoadedWorksheetIndex(String(worksheetIndex))
+        }
       } catch (cause) {
         if (alive) setWorksheetError(`This worksheet could not be displayed. ${cause.message}`)
       } finally {
@@ -310,13 +320,13 @@ export function OriginalBoqPage() {
       </div>
       <div className="original-boq-file-summary">
         <FileSpreadsheet aria-hidden="true" />
-        <span title={metadata?.fileName ?? ''}>{metadata?.fileName ?? 'Loading original workbook…'}</span>
-        <span className="original-boq-readonly-badge"><BadgeCheck aria-hidden="true" /> Saved original</span>
+        <span title={metadata?.fileName ?? ''}>{metadata?.fileName ?? (loadingWorkbook ? 'Loading original workbook…' : 'Original workbook unavailable')}</span>
+        {parsed && !error && !worksheetError && <span className="original-boq-readonly-badge"><BadgeCheck aria-hidden="true" /> Saved original</span>}
       </div>
     </header>
 
     <div className="original-boq-toolbar">
-      <label className="original-boq-worksheet-field"><span>Worksheet</span><select name="originalWorksheet" aria-label="Choose original BOQ worksheet" value={worksheetIndex} disabled={!parsed || loadingWorkbook || loadingWorksheet} onChange={(event) => { setWorksheetIndex(event.target.value); setFilterColumn(null); setActiveMatchIndex(0) }}>
+      <label className="original-boq-worksheet-field"><span>Worksheet</span><select name="originalWorksheet" aria-label="Choose original BOQ worksheet" value={worksheetIndex} disabled={!parsed || loadingWorkbook || loadingWorksheet} onChange={(event) => { setWorksheet(null); setLoadedWorksheetIndex(''); setWorksheetIndex(event.target.value); setFilterColumn(null); setActiveMatchIndex(0) }}>
         {(parsed?.worksheets ?? []).map((item) => <option value={item.index} key={`${item.index}:${item.name}`}>{item.name}</option>)}
       </select></label>
       <div className="original-boq-zoom" role="group" aria-label="Preview zoom">
@@ -380,8 +390,8 @@ export function OriginalBoqPage() {
       {error && <div className="original-boq-state original-boq-state-error" role="alert"><h2>Preview unavailable</h2><p>{error}</p></div>}
       {worksheetError && <div className="original-boq-state original-boq-state-error" role="alert"><h2>Worksheet unavailable</h2><p>{worksheetError}</p><p>Choose another worksheet or return to Cost Load.</p></div>}
       {!loadingWorkbook && !loadingWorksheet && !error && !worksheetError && parsed && !worksheet && <div className="original-boq-state"><FileSpreadsheet aria-hidden="true" /><h2>No worksheet to display</h2><p>This workbook does not contain a previewable worksheet.</p></div>}
-      {worksheet && (visibleRows.count > 0 || currentView.headerRow) && visibleColumns.length > 0 && <BoqWorksheetGrid key={`${project.id}:${worksheetIndex}`} worksheet={worksheet} zoom={zoom} mode="view" liveCells={displayLiveCells} viewRows={visibleRows} viewColumns={visibleColumns} jumpToColumn={jumpColumn} jumpToMatch={activeMatch} viewRevision={viewRevision} columnWidths={currentView.smartWidth ? { ...currentView.smartColumnWidths, ...currentView.columnWidths } : currentView.columnWidths} onColumnWidthChange={resizeColumn} smartWrap={currentView.smartWrap} matches={matches} activeMatchIndex={effectiveMatchIndex} columnFilters={currentView.columnFilters} onOpenColumnFilter={setFilterColumn} onCloseColumnFilter={clearFilterColumn} onColumnFilterChange={changeColumnFilter} columnFilterValues={filterColumn === null ? {} : { [filterColumn]: activeFilterValues }} headerRow={currentView.headerRow} onHeaderRowChange={(row) => { selectHeaderRow(row); setHeaderRowDraft({ worksheet: String(worksheetIndex), value: String(row) }) }} savedPosition={currentView.position} onPositionChange={updateGridPosition} positionKey={storageKey} />}
-      {worksheet && (visibleRows.count === 0 && !currentView.headerRow || visibleColumns.length === 0) && <div className="original-boq-state"><EyeOff aria-hidden="true" /><h2>{visibleColumns.length === 0 ? 'All columns are hidden' : 'No rows match this view'}</h2><p>Your workbook is unchanged. Reset this worksheet’s view to see its full contents again.</p><button type="button" className="primary-button" onClick={resetCurrentView}>Reset view</button></div>}
+      {worksheet && loadedWorksheetIndex === String(worksheetIndex) && (visibleRows.count > 0 || currentView.headerRow) && visibleColumns.length > 0 && <BoqWorksheetGrid key={`${project.id}:${worksheetIndex}`} worksheet={worksheet} zoom={zoom} mode="view" liveCells={displayLiveCells} viewRows={visibleRows} viewColumns={visibleColumns} jumpToColumn={jumpColumn} jumpToMatch={activeMatch} viewRevision={viewRevision} columnWidths={currentView.smartWidth ? { ...currentView.smartColumnWidths, ...currentView.columnWidths } : currentView.columnWidths} onColumnWidthChange={resizeColumn} smartWrap={currentView.smartWrap} matches={matches} activeMatchIndex={effectiveMatchIndex} columnFilters={currentView.columnFilters} onOpenColumnFilter={setFilterColumn} onCloseColumnFilter={clearFilterColumn} onColumnFilterChange={changeColumnFilter} columnFilterValues={filterColumn === null ? {} : { [filterColumn]: activeFilterValues }} headerRow={currentView.headerRow} onHeaderRowChange={(row) => { selectHeaderRow(row); setHeaderRowDraft({ worksheet: String(worksheetIndex), value: String(row) }) }} savedPosition={currentView.position} onPositionChange={updateGridPosition} positionKey={storageKey} />}
+      {worksheet && loadedWorksheetIndex === String(worksheetIndex) && (visibleRows.count === 0 && !currentView.headerRow || visibleColumns.length === 0) && <div className="original-boq-state"><EyeOff aria-hidden="true" /><h2>{visibleColumns.length === 0 ? 'All columns are hidden' : 'No rows match this view'}</h2><p>Your workbook is unchanged. Reset this worksheet’s view to see its full contents again.</p><button type="button" className="primary-button" onClick={resetCurrentView}>Reset view</button></div>}
     </section>
 
     <p className="original-boq-page-note">Highlighted cells show current app values; other cells show the saved workbook. Live values do not guarantee a cell is eligible for priced export. Formulas are not recalculated; images, charts, and some advanced formatting may differ.</p>

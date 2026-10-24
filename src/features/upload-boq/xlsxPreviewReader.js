@@ -311,58 +311,106 @@ export async function parseXlsxPreviewOnly(buffer, archive) {
   }
 }
 
-export function adaptExcelJsWorksheet(worksheet) {
-  const rows = new Map(), columns = []
-  let rowCount = 0, columnCount = 0, cellCount = 0
-  worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-    rowCount = Math.max(rowCount, rowNumber)
-    const cells = new Map()
-    row.eachCell({ includeEmpty: false }, (cell, column) => {
-      cellCount += 1
-      if (cellCount > MAX_PREVIEW_CELLS) throw new Error(`This worksheet contains more than ${MAX_PREVIEW_CELLS.toLocaleString()} populated cells; preview was stopped to protect browser memory.`)
-      const font = cell.font ?? {}, fill = cell.fill?.fgColor?.argb
-      cells.set(column, {
-        value: cell.value,
-        formula: cell.value && typeof cell.value === 'object' ? cell.value.formula ?? '' : '',
-        display: cell.value && typeof cell.value === 'object' && 'formula' in cell.value
-          ? (cell.value.result === undefined || cell.value.result === null ? '' : cell.text ?? String(cell.value.result))
-          : cell.text ?? '',
-        style: {
-          fontFamily: font.name,
-          fontSize: font.size,
-          bold: font.bold,
-          italic: font.italic,
-          underline: font.underline,
-          strike: font.strike,
-          color: font.color?.argb ? `#${font.color.argb.slice(-6)}` : undefined,
-          backgroundColor: fill ? `#${fill.slice(-6)}` : undefined,
-          alignment: { horizontal: cell.alignment?.horizontal, vertical: cell.alignment?.vertical, wrapText: cell.alignment?.wrapText },
-          border: cell.border ?? {},
-          numberFormat: cell.numFmt ?? '',
-        },
-      })
-      columnCount = Math.max(columnCount, column)
-    })
-      rows.set(rowNumber, { number: rowNumber, height: row.height ?? undefined, cells })
-  })
-  for (let col = 1; col <= columnCount; col += 1) columns[col] = worksheet.getColumn(col).width ?? 10
+function adaptExcelJsCell(cell) {
+  const font = cell.font ?? {}, fill = cell.fill?.fgColor?.argb
+  return {
+    value: cell.value,
+    formula: cell.value && typeof cell.value === 'object' ? cell.value.formula ?? '' : '',
+    display: cell.value && typeof cell.value === 'object' && 'formula' in cell.value
+      ? (cell.value.result === undefined || cell.value.result === null ? '' : cell.text ?? String(cell.value.result))
+      : cell.text ?? '',
+    style: {
+      fontFamily: font.name,
+      fontSize: font.size,
+      bold: font.bold,
+      italic: font.italic,
+      underline: font.underline,
+      strike: font.strike,
+      color: font.color?.argb ? `#${font.color.argb.slice(-6)}` : undefined,
+      backgroundColor: fill ? `#${fill.slice(-6)}` : undefined,
+      alignment: { horizontal: cell.alignment?.horizontal, vertical: cell.alignment?.vertical, wrapText: cell.alignment?.wrapText },
+      border: cell.border ?? {},
+      numberFormat: cell.numFmt ?? '',
+    },
+  }
+}
+
+function adaptExcelJsMerges(worksheet) {
   const mergeRanges = worksheet.model.merges ?? []
   if (mergeRanges.length > MAX_MERGES) throw new Error('This worksheet contains too many merged cells for a safe preview.')
-  const merges = mergeRanges.map((range) => {
+  return mergeRanges.map((range) => {
     const [start, end] = range.split(':')
     const first = worksheet.getCell(start), last = worksheet.getCell(end)
     return { firstRow: first.row, firstColumn: first.col, lastRow: last.row, lastColumn: last.col, ownerAddress: start }
   })
+}
+
+function worksheetPreviewBase(worksheet, rows, columnCount, merges) {
+  const columns = []
+  for (let col = 1; col <= columnCount; col += 1) columns[col] = worksheet.getColumn(col).width ?? 10
   return {
     name: worksheet.name,
     rows,
-    rowCount,
+    rowCount: worksheet.rowCount ?? 0,
     columnCount,
     columns,
     merges,
     defaultRowHeight: worksheet.properties?.defaultRowHeight,
     defaultColumnWidth: worksheet.properties?.defaultColWidth,
   }
+}
+
+export function adaptExcelJsWorksheet(worksheet, { startRow = 1, windowSize = 250, maxColumn = 16384 } = {}) {
+  const rows = new Map()
+  let columnCount = Math.min(worksheet.columnCount ?? 0, maxColumn), cellCount = 0
+  const rowCount = worksheet.rowCount ?? 0
+  const safeStartRow = Number.isSafeInteger(startRow) ? Math.max(1, startRow) : 1
+  const endRow = Math.min(rowCount, safeStartRow + Math.max(1, windowSize) - 1)
+  for (let rowNumber = safeStartRow; rowNumber <= endRow; rowNumber += 1) {
+    const row = worksheet.getRow(rowNumber)
+    const cells = new Map()
+    row.eachCell({ includeEmpty: false }, (cell, column) => {
+      if (column > maxColumn) return
+      cellCount += 1
+      if (cellCount > MAX_PREVIEW_CELLS) throw new Error(`This 250-row preview window contains more than ${MAX_PREVIEW_CELLS.toLocaleString()} populated cells; choose a narrower column range or a different worksheet.`)
+      cells.set(column, adaptExcelJsCell(cell))
+      columnCount = Math.max(columnCount, column)
+    })
+    rows.set(rowNumber, { number: rowNumber, height: row.height ?? undefined, cells })
+  }
+  const merges = adaptExcelJsMerges(worksheet).filter((merge) => merge.firstRow >= safeStartRow && merge.lastRow <= endRow && merge.lastColumn <= maxColumn)
+  const allMerges = worksheet.model.merges ?? []
+  const hasClippedMerges = allMerges.some((range) => {
+    const [start, end] = range.split(':')
+    const first = worksheet.getCell(start), last = worksheet.getCell(end)
+    return first.row <= endRow && last.row >= safeStartRow && (first.row < safeStartRow || last.row > endRow || last.col > maxColumn)
+  })
+  return {
+    ...worksheetPreviewBase(worksheet, rows, columnCount, merges),
+    previewStartRow: safeStartRow,
+    previewEndRow: endRow,
+    hasClippedMerges,
+  }
+}
+
+export function adaptExcelJsWorksheetForOriginal(worksheet) {
+  const rowCount = worksheet.rowCount ?? 0
+  if (rowCount > MAX_PREVIEW_ROWS) throw new Error(`This worksheet exceeds the ${MAX_PREVIEW_ROWS.toLocaleString()}-row safe preview limit; it is too large to preview safely.`)
+  const columnCount = worksheet.columnCount ?? 0
+  if (columnCount > 16384) throw new Error('This worksheet exceeds Excel’s 16,384-column limit and is too large to preview safely.')
+  const rows = new Map()
+  let cellCount = 0
+  worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+    const cells = new Map()
+    row.eachCell({ includeEmpty: false }, (cell, column) => {
+      if (column > 16384) throw new Error('This worksheet exceeds Excel’s 16,384-column limit and is too large to preview safely.')
+      cellCount += 1
+      if (cellCount > MAX_PREVIEW_CELLS) throw new Error(`This worksheet exceeds the ${MAX_PREVIEW_CELLS.toLocaleString()}-cell safe preview limit; it is too large to preview safely.`)
+      cells.set(column, adaptExcelJsCell(cell))
+    })
+    rows.set(rowNumber, { number: rowNumber, height: row.height ?? undefined, cells })
+  })
+  return worksheetPreviewBase(worksheet, rows, columnCount, adaptExcelJsMerges(worksheet))
 }
 
 export function previewCellText(cell) {

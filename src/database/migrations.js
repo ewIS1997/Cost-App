@@ -2,6 +2,7 @@ import { APP_FONT_FAMILIES, createAppSettings, createBlankRow, createBlankWorksh
 import { DEFAULT_COLUMN_WIDTHS, DEFAULT_FILTER } from '../domain/constants.js'
 import { validateAllProjectsBackup, validateProjectBackup, validateProject, validateWorksheet } from '../domain/validation.js'
 import { migrateRfiDocumentV1, migrateRfiDocumentV2, migrateRfiDocumentV3, migrateRfiDocumentV4, migrateRfiDocumentV5 } from '../domain/rfiDocument.js'
+import { chooseLegacyBoqSheet } from '../domain/boqWorkbookOwnership.js'
 
 // Stored worksheet, app settings and JSON backup versions evolve independently.
 function addUnitColumnShape(worksheet) {
@@ -170,8 +171,19 @@ export function migrateAppSettings(settings) {
 
 export function migrateBackup(value,options={}) {
   if (value?.backupType==='boq-cost-load-project') {
-    if (![1, 2, 3, 4, 5, 6, 7, 8].includes(value.schemaVersion)) throw new Error('Unsupported project backup type or schema version.')
-    if (value.schemaVersion === 8) { const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(value.schemaVersion)) throw new Error('Unsupported project backup type or schema version.')
+    if (value.schemaVersion === 9) { const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (value.schemaVersion === 8) {
+      const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' '))
+      const record=value.boqWorkbook
+      const metadata=record?.metadata
+      const target=metadata ? chooseLegacyBoqSheet(value.project, value.sheets, metadata.references) : null
+      if(metadata&&!target) throw new Error('Cannot find a worksheet for the original BOQ workbook.')
+      const migrated={...value,schemaVersion:9,boqWorkbooks:metadata?[{...structuredClone(record),metadata:{...structuredClone(metadata),sheetId:target.id}}]:[]}
+      const migratedErrors=validateProjectBackup(migrated); if(migratedErrors.length) throw new Error(migratedErrors.join(' '))
+      delete migrated.boqWorkbook
+      return migrated
+    }
     if (value.schemaVersion === 1) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 2) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 3) { const errors=validateProjectBackup({...value,assemblies:value.assemblies??[],sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
@@ -189,8 +201,21 @@ export function migrateBackup(value,options={}) {
     return migrated
   }
   if (value?.backupType==='boq-cost-load-all-projects') {
-    if (![1, 2, 3, 4, 5, 6, 7, 8].includes(value.schemaVersion)) throw new Error('Unsupported all-projects backup type or schema version.')
-    if (value.schemaVersion === 8) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(value.schemaVersion)) throw new Error('Unsupported all-projects backup type or schema version.')
+    if (value.schemaVersion === 9) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (value.schemaVersion === 8) {
+      const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' '))
+      const boqWorkbooks=(value.boqWorkbooks??[]).map((record)=>{
+        const metadata=record.metadata
+        const project=value.projects.find((item)=>item.id===metadata.projectId)
+        const target=chooseLegacyBoqSheet(project, value.sheets, metadata.references)
+        if(!target) throw new Error(`Cannot find a worksheet for original BOQ workbook in project ${metadata.projectId}.`)
+        return {...record,metadata:{...metadata,sheetId:target.id}}
+      })
+      const migrated={...value,schemaVersion:9,boqWorkbooks}
+      const migratedErrors=validateAllProjectsBackup(migrated); if(migratedErrors.length) throw new Error(migratedErrors.join(' '))
+      return migrated
+    }
     if (value.schemaVersion === 1) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 2) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }
     if (value.schemaVersion === 3) { const errors=validateAllProjectsBackup({...value,assemblies:value.assemblies??[],settings:migrateAppSettings(value.settings),sheets:addUnitToBackupSheets(value.sheets??[])}); if(errors.length) throw new Error(errors.join(' ')) }

@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { deflateRawSync } from 'node:zlib'
 import ExcelJS from 'exceljs'
-import { parseBoqWorkbook } from './boqWorkbookParse.js'
+import { parseBoqWorkbook, parseBoqWorkbookForPreview } from './boqWorkbookParse.js'
+import { loadXlsxWorkbookForInspection } from './xlsxWorkbookInspection.js'
+import { buildBoqImportPlan } from './boqImportPlan.js'
+import { createSheetRecord } from '../../domain/normalization.js'
 import { preflightXlsxArchive, preflightXlsxDefinedNames, XLSX_ARCHIVE_LIMITS, xlsxPreflightUserMessage } from './xlsxArchivePreflight.js'
 
 function zipFixture(entries, { comment = new Uint8Array() } = {}) {
@@ -154,13 +157,29 @@ test('defined-name scan accepts normal, zero, and exactly-at-limit XML names', a
   }
 })
 
-test('defined-name limit rejects one over the limit and parse rejects before workbook loading', async () => {
+test('defined-name scanner reports one over the limit while import uses a sanitized inspection copy', async () => {
   const xml = `<workbook><definedNames>${Array.from({ length: 3 }, (_, i) => `<definedName name="n${i}">'BOQ'!$A$1</definedName>`).join('')}</definedNames></workbook>`
   const bytes = workbookArchive(xml)
   const archive = preflightXlsxArchive(bytes)
   await assert.rejects(preflightXlsxDefinedNames(bytes, archive.workbookXml, { ...XLSX_ARCHIVE_LIMITS, maxDefinedNames: 2 }), /more than 2 Excel defined names/)
-  const uploadLimitXml = `<workbook><definedNames>${Array.from({ length: XLSX_ARCHIVE_LIMITS.maxDefinedNames + 1 }, (_, i) => `<definedName name="n${i}">'BOQ'!$A$1</definedName>`).join('')}</definedNames></workbook>`
-  await assert.rejects(parseBoqWorkbook(mockFile(workbookArchive(uploadLimitXml))), /more than 5,000 Excel defined names/)
+  const workbook = new ExcelJS.Workbook()
+  const sheet = workbook.addWorksheet('BOQ')
+  sheet.addRow(['Code', 'Qty'])
+  for (let row = 2; row <= 401; row += 1) sheet.addRow([`BOQ-${row}`, row])
+  for (let index = 0; index <= XLSX_ARCHIVE_LIMITS.maxDefinedNames; index += 1) workbook.definedNames.add("'BOQ'!$A$1", `n${index}`)
+  const sourceBytes = await workbook.xlsx.writeBuffer()
+  const file = mockFile(sourceBytes)
+  const parsed = await parseBoqWorkbookForPreview(file)
+  assert.equal(parsed.importable, true)
+  assert.deepEqual(parsed.worksheets.map(({ name }) => name), ['BOQ'])
+  assert.equal(parsed.workbook.getWorksheet('BOQ').getCell('A401').value, 'BOQ-401')
+  const importPlan = buildBoqImportPlan({ workbook: parsed.workbook, worksheetIndex: 0, firstRow: 2, lastRow: 401, columns: { boqCode: 'A', boqQty: 'B' }, targetSheet: createSheetRecord('project', 'Sheet 1', 0) })
+  assert.equal(importPlan.imported, 400)
+  assert.equal(importPlan.references[399].excelRow, 401)
+  assert.deepEqual(new Uint8Array(await parsed.originalBlob.arrayBuffer()), new Uint8Array(sourceBytes))
+  const inspection = await loadXlsxWorkbookForInspection(sourceBytes.buffer.slice(sourceBytes.byteOffset, sourceBytes.byteOffset + sourceBytes.byteLength))
+  assert.equal(inspection.usedInspectionCopy, true)
+  assert.equal(inspection.definedNameCount, XLSX_ARCHIVE_LIMITS.maxDefinedNames + 1)
 })
 
 test('defined-name scan ignores comments and CDATA text and rejects malformed XML', async () => {

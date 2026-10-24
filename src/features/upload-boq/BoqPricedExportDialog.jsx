@@ -53,7 +53,7 @@ function OverwriteWarning({ warnings }) {
   </aside>
 }
 
-export function BoqPricedExportDialog({ projectId, onClose }) {
+export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
   const [snapshot, setSnapshot] = useState(null)
   const [safePlan, setSafePlan] = useState(null)
   const [error, setError] = useState('')
@@ -69,7 +69,7 @@ export function BoqPricedExportDialog({ projectId, onClose }) {
       try {
         await useWorkspaceStore.getState().guardNavigation()
         await useWorkspaceStore.getState().flushProject(projectId)
-        const result = await loadBoqExportSnapshot(projectId)
+        const result = await loadBoqExportSnapshot(projectId, sheetId)
         const plan = planBoqPricing(result)
         const checked = await inspectBoqPricedExport(result.blob, result.metadata, plan)
         if (active) { setSnapshot(result); setSafePlan(checked) }
@@ -77,7 +77,7 @@ export function BoqPricedExportDialog({ projectId, onClose }) {
       finally { if (active) setLoading(false) }
     })()
     return () => { active = false }
-  }, [projectId])
+  }, [projectId, sheetId])
 
   const pricing = useMemo(() => snapshot ? planBoqPricing(snapshot) : null, [snapshot])
   const priceFormatter = useMemo(() => new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }), [])
@@ -97,7 +97,7 @@ export function BoqPricedExportDialog({ projectId, onClose }) {
     try {
       await useWorkspaceStore.getState().guardNavigation()
       await useWorkspaceStore.getState().flushProject(projectId)
-      const latest = await loadBoqExportSnapshot(projectId)
+      const latest = await loadBoqExportSnapshot(projectId, sheetId)
       if (snapshotKey(latest) !== snapshotKey(snapshot) || !await haveSameBlobBytes(latest.blob, snapshot.blob)) {
         const freshPricing = planBoqPricing(latest)
         const freshSafePlan = await inspectBoqPricedExport(latest.blob, latest.metadata, freshPricing)

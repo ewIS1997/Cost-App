@@ -24,6 +24,17 @@ test('summary rows calculate item unit cost from its largest quantity and projec
   assert.equal('resourceLineCount' in rows[0], false)
 })
 
+test('summary rows retain original BOQ order within each sheet', () => {
+  const rows = createProjectSummaryRows([
+    sheet('A', [row('a1', 'a01', 1, 1), row('z1', 'z01', 1, 1), row('b1', 'b01', 1, 1)]),
+    sheet('B', [row('b2', 'b01', 1, 1), row('a2', 'a01', 1, 1)]),
+  ])
+
+  assert.deepEqual(rows.map(({ sheetId, boqCode }) => [sheetId, boqCode]), [
+    ['A', 'A01'], ['A', 'Z01'], ['A', 'B01'], ['B', 'B01'], ['B', 'A01'],
+  ])
+})
+
 test('summary Unit is shown only when all resource rows for a BQ item agree', () => {
   const rows = createProjectSummaryRows([sheet('A', [
     row('a1', 'CW-1', 50, 500, { unit: 'm2' }),

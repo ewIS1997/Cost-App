@@ -40,59 +40,84 @@ function workbookFile(sheets) {
   return { size: buffer.byteLength, arrayBuffer: async () => buffer }
 }
 
-test('exports styled BOQ groups, formulas, workbook controls, and a compatible import round trip', async () => {
-  const workbook = await createCostLoadWorkbook('Sample project', sourceSheet, ExcelJS)
+function displayedValue(cell) {
+  // ExcelJS's value getter omits a cached result of 0; the underlying model retains it.
+  return cell.type === ExcelJS.ValueType.Formula ? cell.model.result ?? '' : cell.value
+}
+
+test('exports report-aligned BQ summaries with their resources on one review worksheet', async () => {
+  const sheet = { ...sourceSheet, id: 'sheet-1', data: {
+    ...sourceSheet.data,
+    reportDescriptions: { 'A.01': 'Foundation work', 'B.01': 'Steelwork' },
+    reportRemarks: { 'A.01': 'Report remark\nSecond line' },
+  } }
+  const workbook = await createCostLoadWorkbook('Sample project', sheet, ExcelJS)
   const buffer = await workbook.xlsx.writeBuffer()
   const reloaded = new ExcelJS.Workbook()
   await reloaded.xlsx.load(buffer)
 
-  const worksheet = reloaded.getWorksheet('BOQ Template')
+  assert.equal(reloaded.worksheets.length, 1)
+  const worksheet = reloaded.getWorksheet('Cost Load')
   assert.ok(worksheet)
   assert.deepEqual(worksheet.getRow(1).values.slice(1), [
-    'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override', 'Used Cost', 'BOQ Qty', 'Total Cost', 'Remark',
+    'BQ Code', 'BQ Item Description', 'Unit Price', 'Total Price', 'Remark', 'BOQ Quantity',
   ])
   assert.equal(worksheet.getCell('A2').value, 'A.01')
-  assert.equal(worksheet.getCell('C2').value, 0)
-  assert.equal(worksheet.getCell('C3').value.formula, '2+2')
-  assert.equal(worksheet.getCell('C3').value.result, 4)
-  assert.equal(worksheet.getCell('F2').value, 0)
-  assert.equal(worksheet.getCell('J2').value, 0)
-
-  assert.equal(worksheet.getCell('G2').value.formula, 'IF(OR(C2="",E2="",F2=""),"",C2*E2*F2)')
-  assert.equal(worksheet.getCell('I4').value.formula, 'IF(H4<>"",H4,G4)')
-  assert.equal(worksheet.getCell('I4').value.result, 12.5)
-  assert.equal(worksheet.getCell('K4').value.result, 37.5)
-
+  assert.equal(worksheet.getCell('B2').value, 'Foundation work')
+  assert.equal(displayedValue(worksheet.getCell('C2')), 100)
+  assert.equal(displayedValue(worksheet.getCell('D2')), 300)
+  assert.equal(worksheet.getCell('C2').value.formula, 'IF(AND(ISNUMBER(F2),F2<>0),D2/F2,"")')
+  assert.equal(worksheet.getCell('D2').value.formula, 'SUM(I4:I6)')
+  assert.equal(worksheet.getCell('E2').value, 'Report remark\nSecond line')
+  assert.equal(worksheet.getCell('F2').value, 3)
+  assert.deepEqual(worksheet.getRow(3).values.slice(1), [
+    'Resource Name', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override Cost', 'Used Cost', 'Total Cost',
+  ])
+  assert.equal(worksheet.getCell('A4').value, 'Concrete')
+  assert.equal(worksheet.getCell('B4').value, 0)
+  assert.equal(worksheet.getCell('E4').value, 0)
+  assert.equal(displayedValue(worksheet.getCell('F4')), 0)
+  assert.equal(worksheet.getCell('G4').value, null)
+  assert.equal(displayedValue(worksheet.getCell('I4')), 0)
+  assert.equal(worksheet.getCell('B5').value.formula, '2+2')
+  assert.equal(displayedValue(worksheet.getCell('B5')), 4)
+  assert.equal(displayedValue(worksheet.getCell('I5')), 240)
+  assert.equal(worksheet.getCell('A6').value, 'Later item run')
+  assert.equal(worksheet.getCell('A8').value, 'BQ Code')
+  assert.equal(worksheet.getCell('A9').value, 'B.01')
+  assert.equal(worksheet.getCell('B9').value, 'Steelwork')
+  assert.equal(displayedValue(worksheet.getCell('C9')), 12.5)
+  assert.equal(displayedValue(worksheet.getCell('D9')), 37.5)
+  assert.equal(worksheet.getCell('D9').value.formula, 'SUM(I11:I11)')
+  assert.equal(worksheet.getCell('G11').value, 12.5)
+  assert.equal(displayedValue(worksheet.getCell('H11')), 12.5)
+  assert.equal(displayedValue(worksheet.getCell('I11')), 37.5)
+  assert.equal(worksheet.getCell('A14').value, 'Unassigned')
+  assert.equal(worksheet.getCell('A16').value, 'Uncoded note')
   assert.equal(worksheet.getCell('A1').fill.fgColor.argb, 'FF17324D')
   assert.equal(worksheet.getCell('A1').font.bold, true)
-  assert.equal(worksheet.getCell('A2').fill.fgColor.argb, 'FFDCEBFA')
-  assert.equal(worksheet.getCell('B2').fill.fgColor.argb, worksheet.getCell('B3').fill.fgColor.argb)
-  assert.notEqual(worksheet.getCell('B3').fill.fgColor.argb, worksheet.getCell('B4').fill.fgColor.argb)
-  assert.equal(worksheet.getCell('B5').fill.fgColor.argb, 'FFF5F6F7')
-  assert.equal(worksheet.getCell('A6').border.top.style, 'medium')
-  assert.equal(worksheet.getCell('G2').fill.fgColor.argb, 'FFEAF0F4')
-
-  assert.equal(worksheet.autoFilter, 'A1:L6')
-  assert.equal(worksheet.views[0].state, 'frozen')
-  assert.equal(worksheet.views[0].ySplit, 1)
-  assert.equal(worksheet.getColumn(2).width, Math.round(190 / 7))
-  assert.ok(reloaded.getWorksheet('Instructions').getCell('A7').value.includes('alternating light row fills'))
-
+  assert.equal(worksheet.getCell('A1').border.top.style, 'medium')
+  assert.equal(worksheet.getCell('A2').border.left.style, 'medium')
+  assert.equal(worksheet.getCell('F2').border.bottom.style, 'medium')
+  assert.equal(worksheet.getCell('A3').fill.fgColor.argb, 'FF0D6B72')
+  assert.equal(worksheet.getCell('A3').border.bottom.style, 'medium')
+  assert.equal(worksheet.getCell('B4').fill.fgColor.argb, 'FFF0F7FB')
+  for (const edge of ['top', 'bottom', 'left', 'right']) assert.equal(worksheet.getCell('B4').border[edge].style, 'thin')
+  assert.equal(worksheet.getCell('F4').fill.fgColor.argb, 'FFE8F3F2')
+  assert.equal(worksheet.getCell('F2').fill.fgColor.argb, 'FFF1F3F5')
+  assert.equal(worksheet.getCell('A7').border?.bottom, undefined)
+  assert.equal(worksheet.autoFilter, undefined)
+  assert.notEqual(worksheet.views[0].state, 'frozen')
+  assert.equal(worksheet.views[0].showGridLines, false)
+  assert.equal(worksheet.getColumn(2).width, 36)
+  assert.equal(worksheet.getColumn(10).hidden, true)
   const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-  const parsed = await parseCostLoadExcel({ size: arrayBuffer.byteLength, arrayBuffer: async () => arrayBuffer })
-  assert.equal(parsed.rows.length, sourceSheet.data.rows.length)
-  assert.deepEqual(parsed.rows.map(({ boqCode, resource, cqbi, rate, override, boqQty, remark }) => ({ boqCode, resource, cqbi, rate, override, boqQty, remark })), [
-    { boqCode: 'A.01', resource: 'Concrete', cqbi: 0, rate: 0, override: null, boqQty: 0, remark: 'Zero values stay valid\nSecond remark line' },
-    { boqCode: 'A.01', resource: 'Labour', cqbi: 4, rate: 10, override: null, boqQty: 3, remark: '' },
-    { boqCode: 'B.01', resource: 'Steel', cqbi: 1, rate: 10, override: 12.5, boqQty: 3, remark: '' },
-    { boqCode: '', resource: 'Uncoded note', cqbi: 1, rate: 10, override: null, boqQty: 3, remark: '' },
-    { boqCode: 'A.01', resource: 'Later item run', cqbi: 1, rate: 10, override: null, boqQty: 3, remark: '' },
-  ])
+  await assert.rejects(parseCostLoadExcel({ size: arrayBuffer.byteLength, arrayBuffer: async () => arrayBuffer }), /supported BOQ Code header/)
 })
 
-test('Excel export serializes item images below their final resource row without overlap or shifted formulas', async () => {
+test('Excel export serializes item images below resources without overlap', async () => {
   const rows=[createRow('CW-01','Frame'),createRow('CW-01','Glass'),createRow('CW-02','Fixings')]
-  const sheet={name:'Facade',data:{...sourceSheet.data,rows}}
+  const sheet={id:'facade',name:'Facade',data:{...sourceSheet.data,rows}}
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aTl8AAAAASUVORK5CYII=','base64')
   const attachments=[
     {id:'photo-1',boqCode:'CW-01',position:0,mimeType:'image/png',width:2000,height:100,blob:new Blob([png],{type:'image/png'})},
@@ -102,15 +127,168 @@ test('Excel export serializes item images below their final resource row without
   const buffer=await workbook.xlsx.writeBuffer()
   const reopened=new ExcelJS.Workbook()
   await reopened.xlsx.load(buffer)
-  const worksheet=reopened.getWorksheet('BOQ Template')
-  assert.equal(worksheet.rowCount,5)
-  assert.equal(worksheet.getCell('A5').value,'CW-02')
-  assert.equal(worksheet.getCell('G5').value.formula,'IF(OR(C5="",E5="",F5=""),"",C5*E5*F5)')
+  const worksheet=reopened.getWorksheet('Cost Load')
+  assert.equal(worksheet.getCell('A5').value,'Glass')
+  assert.equal(worksheet.getCell('A8').value,'BQ Code')
+  assert.equal(worksheet.getCell('A9').value,'CW-02')
   assert.equal(worksheet.getImages().length,2)
-  assert.equal(worksheet.getImages()[0].range.tl.nativeRow,3)
-  assert.equal(worksheet.getImages()[1].range.tl.nativeRow,3)
-  assert.ok(worksheet.getImages()[0].range.ext.width<=worksheet.columns.slice(0,6).reduce((sum,column)=>sum+(column.width??10)*7,0))
-  assert.ok(worksheet.getImages()[1].range.tl.nativeCol>=6)
+  assert.equal(worksheet.getImages()[0].range.tl.nativeRow,5)
+  assert.equal(worksheet.getImages()[1].range.tl.nativeRow,5)
+  assert.ok(worksheet.getImages()[0].range.ext.width<=worksheet.columns.slice(0,4).reduce((sum,column)=>sum+(column.width??10)*7,0))
+  assert.ok(worksheet.getImages()[1].range.tl.nativeCol>=4)
+})
+
+test('keeps separate imported identities, empty items, and unnamed cost-bearing resources', async () => {
+  const sheet = { id: 'distinct', name: 'Same codes', data: { rows: [
+    createRow('X', 'First', { sourceItemId: 'item-1', boqQty: 0 }),
+    createRow('X', '', { sourceItemId: 'item-2', cqbi: null, cr: null, rate: null, unit: '', boqQty: 4 }),
+    createRow('X', '', { sourceItemId: 'item-1', override: 7, boqQty: 0 }),
+  ], reportItemText: { 'item-1': { description: 'First item', remark: 'One' }, 'item-2': { description: 'Second item', remark: 'Two' } } } }
+  const workbook = await createCostLoadWorkbook('Project', sheet, ExcelJS)
+  const worksheet = workbook.getWorksheet('Cost Load')
+  assert.equal(worksheet.getCell('B2').value, 'First item')
+  assert.equal(worksheet.getCell('E2').value, 'One')
+  assert.equal(worksheet.getCell('F2').value, 0)
+  assert.equal(worksheet.getCell('A5').value, '')
+  assert.equal(worksheet.getCell('G5').value, 7)
+  assert.equal(worksheet.getCell('B8').value, 'Second item')
+  assert.equal(worksheet.getCell('E8').value, 'Two')
+  assert.equal(worksheet.getCell('F8').value, 4)
+  assert.equal(worksheet.getCell('A9').value, 'Resource Name')
+  assert.equal(worksheet.getCell('A10').value, null)
+})
+
+test('places a same-code image with its owning imported item, not the last matching code', async () => {
+  const rows = [
+    createRow('SAME', 'First', { id: 'owner-row', sourceItemId: 'first' }),
+    createRow('SAME', 'Second', { id: 'other-row', sourceItemId: 'second' }),
+  ]
+  const sheet = { id: 'image-sheet', name: 'Images', data: { rows } }
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aTl8AAAAASUVORK5CYII=', 'base64')
+  const attachment = { id: 'owned-image', boqCode: 'SAME', itemRowIds: ['owner-row'], position: 0,
+    mimeType: 'image/png', width: 100, height: 100, blob: new Blob([png], { type: 'image/png' }) }
+  const workbook = await createCostLoadWorkbook('Project', sheet, ExcelJS, [attachment])
+  const reopened = new ExcelJS.Workbook()
+  await reopened.xlsx.load(await workbook.xlsx.writeBuffer())
+  const worksheet = reopened.getWorksheet('Cost Load')
+  assert.equal(worksheet.getImages().length, 1)
+  assert.equal(worksheet.getImages()[0].range.tl.nativeRow, 4)
+  assert.equal(worksheet.getCell('A7').value, 'BQ Code')
+  assert.equal(worksheet.getCell('A8').value, 'SAME')
+
+  await assert.rejects(createCostLoadWorkbook('Project', sheet, ExcelJS, [{ ...attachment, itemRowIds: [] }]), /ambiguous image ownership/)
+  await assert.rejects(createCostLoadWorkbook('Project', sheet, ExcelJS, [{ ...attachment, itemRowIds: ['owner-row', 'other-row'] }]), /ambiguous image ownership/)
+})
+
+test('resource costs and rates remain visibly precise while summary prices retain money formatting', async () => {
+  const sheet = { id: 'precision', name: 'Precision', data: { rows: [
+    createRow('P', 'Fractional', { rate: 0.004, cr: 1, boqQty: 2 }),
+  ] } }
+  const workbook = await createCostLoadWorkbook('Project', sheet, ExcelJS)
+  const reopened = new ExcelJS.Workbook()
+  await reopened.xlsx.load(await workbook.xlsx.writeBuffer())
+  const worksheet = reopened.getWorksheet('Cost Load')
+  assert.equal(worksheet.getCell('E4').value, 0.004)
+  assert.equal(displayedValue(worksheet.getCell('F4')), 0.004)
+  assert.equal(displayedValue(worksheet.getCell('H4')), 0.004)
+  assert.equal(displayedValue(worksheet.getCell('I4')), 0.008)
+  for (const column of ['E', 'F', 'G', 'H', 'I']) {
+    assert.equal(worksheet.getCell(`${column}4`).numFmt, '#,##0.########;[Red]-#,##0.########;0')
+  }
+  assert.equal(worksheet.getCell('C2').numFmt, '#,##0.00;[Red]-#,##0.00;0.00')
+})
+
+test('live formulas preserve mixed resource quantities, blank inputs, and zero overrides', async () => {
+  const sheet = { id: 'formulas', name: 'Formulas', data: { rows: [
+    createRow('A', 'Overridden', { override: 0, boqQty: 5 }),
+    createRow('A', 'Mixed quantity', { cqbi: 2, cr: 3, rate: 4, boqQty: 3 }),
+    createRow('A', 'Unpriced', { rate: null, boqQty: 2 }),
+    createRow('B', 'Zero quantity', { boqQty: 0 }),
+    createRow('C', '', { cqbi: null, unit: '', cr: null, rate: null, boqQty: null }),
+  ] } }
+  const workbook = await createCostLoadWorkbook('Project', sheet, ExcelJS)
+  const reopened = new ExcelJS.Workbook()
+  await reopened.xlsx.load(await workbook.xlsx.writeBuffer())
+  const worksheet = reopened.getWorksheet('Cost Load')
+  assert.equal(worksheet.getColumn(10).hidden, true)
+  assert.equal(worksheet.getCell('F2').value, 5)
+  assert.equal(worksheet.getCell('J4').value, 5)
+  assert.equal(worksheet.getCell('J5').value, 3)
+  assert.equal(worksheet.getCell('J6').value, 2)
+  assert.equal(worksheet.getCell('F4').value.formula, 'IF(COUNT(B4,D4,E4)=3,B4*D4*E4,"")')
+  assert.equal(worksheet.getCell('H4').value.formula, 'IF(ISNUMBER(G4),G4,IF(ISNUMBER(F4),F4,""))')
+  assert.equal(worksheet.getCell('I4').value.formula, 'IF(AND(ISNUMBER(H4),ISNUMBER(J4)),H4*J4,"")')
+  assert.equal(displayedValue(worksheet.getCell('F4')), 20)
+  assert.equal(displayedValue(worksheet.getCell('H4')), 0)
+  assert.equal(displayedValue(worksheet.getCell('I4')), 0)
+  assert.equal(displayedValue(worksheet.getCell('I5')), 72)
+  assert.equal(worksheet.getCell('D2').value.formula, 'SUM(I4:I6)')
+  assert.equal(displayedValue(worksheet.getCell('D2')), 72)
+  assert.equal(displayedValue(worksheet.getCell('C2')), 14.4)
+  for (const column of ['F', 'H', 'I']) assert.equal(displayedValue(worksheet.getCell(`${column}6`)), '')
+  assert.equal(worksheet.getCell('J11').value, 0)
+  assert.equal(displayedValue(worksheet.getCell('I11')), 0)
+  assert.equal(displayedValue(worksheet.getCell('C9')), '')
+  assert.equal(worksheet.getCell('D14').value.formula, 'SUM(0)')
+  assert.equal(displayedValue(worksheet.getCell('D14')), 0)
+  assert.equal(displayedValue(worksheet.getCell('C14')), '')
+  assert.equal(worksheet.getCell('J15').value, null)
+})
+
+test('exports every stored numeric equation as a live Excel input formula with its original result', async () => {
+  const sheet = { id: 'equations', name: 'Equations', data: { rows: [
+    createRow('E', 'Calculated', { cqbi: 14, cr: 1250, rate: 500, override: 0, boqQty: 3,
+      expressions: { cqbi: '2(3+4)', cr: '1,200+50', rate: '=1e3/2', override: '2-2', boqQty: '1+2' } }),
+    createRow('E', 'Plain'),
+  ] } }
+  const workbook = await createCostLoadWorkbook('Project', sheet, ExcelJS)
+  const reopened = new ExcelJS.Workbook()
+  await reopened.xlsx.load(await workbook.xlsx.writeBuffer())
+  const worksheet = reopened.getWorksheet('Cost Load')
+  for (const [address, formula, result] of [
+    ['B4', '2*(3+4)', 14], ['D4', '1200+50', 1250], ['E4', '1e3/2', 500], ['G4', '2-2', 0], ['J4', '1+2', 3],
+  ]) {
+    const cell = worksheet.getCell(address)
+    assert.equal(cell.value.formula, formula)
+    assert.equal(cell.model.result, result)
+  }
+  assert.equal(worksheet.getColumn(10).hidden, true)
+  assert.equal(displayedValue(worksheet.getCell('F4')), 8750000)
+  assert.equal(displayedValue(worksheet.getCell('H4')), 0)
+  assert.equal(displayedValue(worksheet.getCell('I4')), 0)
+  assert.equal(displayedValue(worksheet.getCell('I5')), 60)
+  assert.equal(displayedValue(worksheet.getCell('D2')), 60)
+  assert.equal(worksheet.getCell('B5').value, 1)
+  assert.equal(worksheet.getCell('D5').value, 2)
+  assert.equal(worksheet.getCell('E5').value, 10)
+  assert.equal(worksheet.getCell('G5').value, null)
+  assert.equal(worksheet.getCell('J5').value, 3)
+
+  const invalid = { ...sheet, data: { rows: [{ ...sheet.data.rows[0], cqbi: 15 }] } }
+  await assert.rejects(createCostLoadWorkbook('Project', invalid, ExcelJS), /cqbi: stored equation does not match/)
+  const unsafe = { ...sheet, data: { rows: [{ ...sheet.data.rows[0], expressions: { cqbi: 'SUM(1)' } }] } }
+  await assert.rejects(createCostLoadWorkbook('Project', unsafe, ExcelJS), /cqbi: stored equation does not match/)
+})
+
+test('long multiline report text stays exact and gains bounded continuation rows before resources', async () => {
+  const remark = Array.from({ length: 40 }, (_, index) => `Remark line ${index + 1}`.padEnd(24, '.')).join('\n')
+  const sheet = { id: 'long-text', name: 'Text', data: {
+    rows: [createRow('TEXT', 'Resource')], reportRemarks: { TEXT: remark },
+  } }
+  const workbook = await createCostLoadWorkbook('Project', sheet, ExcelJS)
+  const reopened = new ExcelJS.Workbook()
+  await reopened.xlsx.load(await workbook.xlsx.writeBuffer())
+  const worksheet = reopened.getWorksheet('Cost Load')
+  assert.equal(worksheet.getCell('E2').value, remark)
+  assert.equal(worksheet.getCell('D3').value, 'Remark continued')
+  assert.equal(worksheet.getCell('A3').border.left.style, 'medium')
+  assert.equal(worksheet.getCell('E3').border.bottom.style, 'medium')
+  assert.ok(worksheet.getCell('E3').value.includes('Remark line 40'))
+  assert.equal(worksheet.getCell('A4').value, 'Resource Name')
+  assert.equal(worksheet.getCell('A5').value, 'Resource')
+  assert.equal(worksheet.getCell('D2').value.formula, 'SUM(I5:I5)')
+  assert.equal(worksheet.getCell('I5').value.formula, 'IF(AND(ISNUMBER(H5),ISNUMBER(J5)),H5*J5,"")')
+  for (let row = 2; row <= 3; row += 1) assert.ok(worksheet.getRow(row).height <= 409)
 })
 
 test('uses a valid worksheet when an empty BOQ Template tab exists', async () => {

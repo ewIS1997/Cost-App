@@ -1,9 +1,11 @@
 export function reportSelectionBounds(selection, rows, columns) {
   if (!selection) return null
-  const anchorRow = rows.findIndex((row) => row.id === selection.anchor.rowId)
-  const extentRow = rows.findIndex((row) => row.id === selection.extent.rowId)
-  const anchorColumn = columns.findIndex((column) => column.key === selection.anchor.columnKey)
-  const extentColumn = columns.findIndex((column) => column.key === selection.extent.columnKey)
+  const rowIndexes = new Map(rows.map((row, index) => [row.id, index]))
+  const columnIndexes = new Map(columns.map((column, index) => [column.key, index]))
+  const anchorRow = rowIndexes.get(selection.anchor.rowId) ?? -1
+  const extentRow = rowIndexes.get(selection.extent.rowId) ?? -1
+  const anchorColumn = columnIndexes.get(selection.anchor.columnKey) ?? -1
+  const extentColumn = columnIndexes.get(selection.extent.columnKey) ?? -1
   if ([anchorRow, extentRow, anchorColumn, extentColumn].some((index) => index < 0)) return null
   return {
     top: Math.min(anchorRow, extentRow), bottom: Math.max(anchorRow, extentRow),

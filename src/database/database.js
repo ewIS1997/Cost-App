@@ -3,6 +3,7 @@ import { DATABASE_NAME } from '../domain/constants.js'
 import { migrateUnitColumn, migrateWorksheetData } from './migrations.js'
 import { migrateRfiDocumentV1, migrateRfiDocumentV2, migrateRfiDocumentV3, migrateRfiDocumentV4, migrateRfiDocumentV5 } from '../domain/rfiDocument.js'
 import { normalizeBoqCode } from '../domain/normalization.js'
+import { chooseLegacyBoqSheet } from '../domain/boqWorkbookOwnership.js'
 
 export const database = new Dexie(DATABASE_NAME)
 const stores = {
@@ -137,5 +138,43 @@ database.version(15).stores({
   rfiDocuments: 'projectId, updatedAt',
   rfiImageBlobs: 'id, projectId',
   boqWorkbooks: '&projectId, workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+})
+database.version(16).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: '&projectId, workbookId',
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+}).upgrade(async (transaction) => {
+  const legacyRecords = await transaction.table('boqWorkbooks').toArray()
+  const sheets = await transaction.table('sheets').toArray()
+  const projects = await transaction.table('projects').toArray()
+  const sheetTable = transaction.table('boqSheetWorkbooks')
+  for (const metadata of legacyRecords) {
+    const project = projects.find((item) => item.id === metadata.projectId)
+    const projectSheets = sheets.filter((item) => item.projectId === metadata.projectId)
+    const sheet = chooseLegacyBoqSheet(project, projectSheets, metadata.references)
+    if (!sheet) throw new Error(`Cannot find a worksheet for original BOQ workbook in project ${metadata.projectId}.`)
+    const references = Array.isArray(metadata.references) ? metadata.references : []
+    const referencedSheets = new Set(projectSheets.filter((item) => item.data.rows.some((row) => references.some((reference) => reference?.sourceItemId === row.sourceItemId))).map((item) => item.id))
+    await sheetTable.add({ ...metadata, sheetId: sheet.id, legacySheetAssignment: referencedSheets.size > 1 || referencedSheets.size === 0 })
+  }
+})
+database.version(17).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  'boqWorkbooks': null,
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
   boqWorkbookBlobs: '&workbookId, projectId',
 })

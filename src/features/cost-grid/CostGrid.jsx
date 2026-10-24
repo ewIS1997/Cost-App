@@ -10,7 +10,6 @@ import { COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN, DEFAULT_FILTER, FILL_CELL_LIMIT, RO
 import { formatNumber, getRowDerivedValues } from '../../domain/calculations.js'
 import { summarizeBoqItemCosts } from '../../domain/boqItemCostSummary.js'
 import { createBlankRow, createId, normalizeBoqCode } from '../../domain/normalization.js'
-import { copyResourcesToBoq } from '../../domain/resourceCopy.js'
 import { updateWorksheetRowRate } from '../../domain/worksheetRates.js'
 import { isImageTargetCurrent, prepareImageAttachment, normalizeAttachmentCode } from '../../domain/imageAttachments.js'
 import { getInsertionValuesFromRow, getProjectionValue, projectVisibleRowIds } from '../../domain/projection.js'
@@ -30,6 +29,7 @@ import { FindReplaceDialog } from './FindReplaceDialog.jsx'
 import { findDirectionalEdge, isBlankCell } from './gridNavigation.js'
 import { gridPositionKey, readGridPosition as readStoredGridPosition, writeGridPosition as writeStoredGridPosition } from './gridPosition.js'
 import { firstCqbiByBoqCode, unitCostPerCqbi } from './boqUnitCostPerCqbi.js'
+import { executeResourceReplacement } from './executeResourceReplacement.js'
 
 const coreFeatures = tableFeatures({})
 const UNIT_SUGGESTIONS = ['kg', 'sheet', 'liter', 'm²', 'm³', 'm', 'pcs', 'ton']
@@ -48,7 +48,7 @@ function activeFilter(filter = {}) {
   return Boolean(filter.search || filter.condition || filter.selected !== null)
 }
 
-export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, onRequestReportRemark, showImages = true }) {
+export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, onRequestReportRemark, showImages = true, onAddFirstRow, onImportExcel, importExcelDisabled = false, importExcelDisabledReason = '', onUploadBoq, uploadBoqDisabled = false, uploadBoqDisabledReason = '' }) {
   const preferences=useUiStore((state)=>state.preferences)
   const projectId = useWorkspaceStore((state) => state.project?.id)
   const positionKey = projectId ? gridPositionKey(projectId, sheet.id) : null
@@ -70,6 +70,8 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
   const hoveredBoqCodeRef = useRef('')
   const resourceShortcutSequenceRef = useRef(null)
   const resourceClipboardRef = useRef(null)
+  const resourceReplacementInProgressRef = useRef(false)
+  const resourceShortcutMountedRef = useRef(true)
   const rowClipboardRef = useRef(null)
   const cellClipboardRef = useRef(null)
   const dragSelectionRef = useRef(false)
@@ -113,6 +115,11 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
   const redoSheet = useWorkspaceStore((state) => state.redoSheet)
 
   useEffect(() => {
+    resourceShortcutMountedRef.current = true
+    return () => { resourceShortcutMountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
     resourceClipboardRef.current = null
     rowClipboardRef.current = null
     hoveredBoqCodeRef.current = ''
@@ -131,7 +138,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       const timeout = setTimeout(() => { resourceShortcutSequenceRef.current = null }, 500)
       resourceShortcutSequenceRef.current = { key, code, timeout }
     }
-    const onResourceShortcut = (event) => {
+    const onResourceShortcut = async (event) => {
       const target = event.target
       if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]')) {
         clearSequence()
@@ -169,27 +176,35 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       const copied = resourceClipboardRef.current
       if (!copied) { notify('Hover a source BOQ row number and press CC first.', 'warning'); return }
       if (copied.sourceCode === code) { notify('Choose a different destination BOQ item.', 'warning'); return }
+      if (resourceReplacementInProgressRef.current) { notify('A resource replacement is still saving. Wait for it to finish, then try again.', 'warning'); return }
+      resourceReplacementInProgressRef.current = true
       try {
-        mutateSheet(sheet.id, (draft) => {
-          const destinationRows = draft.rows.filter((row) => normalizeBoqCode(row.boqCode) === code)
-          if (!destinationRows.length) throw new Error(`Destination BOQ ${code} is no longer available.`)
-          if (new Set(destinationRows.map((row) => row.sourceItemId ?? 'legacy')).size > 1) throw new Error(`BOQ ${code} identifies multiple imported items. Resource replacement is unavailable for this ambiguous code.`)
-          const insertionIndex = draft.rows.findIndex((row) => normalizeBoqCode(row.boqCode) === code)
-          draft.rows = draft.rows.filter((row) => normalizeBoqCode(row.boqCode) !== code)
-          const replacements = copyResourcesToBoq(copied.rows, destinationRows, code, createId, { preserveDestinationCqbi: key === 'p' })
-          draft.rows.splice(insertionIndex, 0, ...replacements)
+        const result = await executeResourceReplacement({
+          store: useWorkspaceStore,
+          sheetId: sheet.id,
+          projectId: projectId,
+          destinationCode: code,
+          sourceRows: copied.rows,
+          preserveDestinationCqbi: key === 'p',
+          isCurrent: () => resourceShortcutMountedRef.current,
+          createRowId: createId,
         })
+        if (result.status === 'cancelled') {
+          notify('Worksheet changed; try the shortcut again.', 'warning')
+          return
+        }
         notify(key === 'p'
           ? `Replaced resources for BOQ ${code}; preserved its existing CQBI.`
           : `Replaced resources for BOQ ${code} with ${copied.rows.length} copied resource${copied.rows.length === 1 ? '' : 's'}.`)
       } catch (reason) { notify(reason.message, 'error') }
+      finally { resourceReplacementInProgressRef.current = false }
     }
     window.addEventListener('keydown', onResourceShortcut, true)
     return () => {
       window.removeEventListener('keydown', onResourceShortcut, true)
       clearSequence()
     }
-  }, [sheet.id, sheet.data.rows, mutateSheet])
+  }, [sheet.id, sheet.data.rows, projectId])
 
   const visibleColumnDefinitions = useMemo(() => COLUMN_DEFINITIONS
     .filter((column) => !sheet.data.hiddenColumnKeys.includes(column.key)), [sheet.data.hiddenColumnKeys])
@@ -1463,7 +1478,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
         const filter = filters[column.key] ?? DEFAULT_FILTER
         const isFiltered = activeFilter(filter)
         const sortDirection = sheet.data.sort?.col === column.index ? sheet.data.sort.direction : null
-        return <div className={`column-header${isFiltered ? ' has-filter' : ''}`} key={header.id}>
+        return <div className={`column-header${isFiltered ? ' has-filter' : ''}${sortDirection ? ' has-sort' : ''}`} key={header.id}>
           <span className="column-heading-text" title={column.label}><small>{column.letter}</small><b>{column.label}</b></span>
           <button
             type="button"
@@ -1515,7 +1530,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       if (headerRef.current) headerRef.current.style.transform = `translateX(${-event.currentTarget.scrollLeft}px)`
       scheduleGridPositionWrite()
     }}>
-     <div className={`grid-spacer${dragSelecting ? ' is-drag-selecting' : ''}${fillDrag ? ' is-fill-dragging' : ''}`} ref={gridRef} role="grid" tabIndex={0} aria-label="Cost worksheet" aria-rowcount={rowModel.length} aria-colcount={columns.length} style={{ height: `${virtualizer.getTotalSize()}px` }} onKeyDown={onGridKeyDown} onCopy={onGridCopy} onCut={onGridCut} onPaste={onGridPaste} onFocus={() => setStatus(active ? `${columns[activeColumnIndex]?.label}, row ${activeRowIndex + 1}` : 'Worksheet grid')}>
+     <div className={`grid-spacer${dragSelecting ? ' is-drag-selecting' : ''}${fillDrag ? ' is-fill-dragging' : ''}`} ref={gridRef} role="grid" tabIndex={0} aria-label="Cost worksheet" aria-rowcount={rowModel.length} aria-colcount={columns.length} style={{ width: `${gutterWidth + columns.reduce((sum, column) => sum + column.size, 0)}px`, height: `${virtualizer.getTotalSize()}px` }} onKeyDown={onGridKeyDown} onCopy={onGridCopy} onCut={onGridCut} onPaste={onGridPaste} onFocus={() => setStatus(active ? `${columns[activeColumnIndex]?.label}, row ${activeRowIndex + 1}` : 'Worksheet grid')}>
          {virtualizer.getVirtualItems().map((virtualRow) => {
             const row = rowModel[virtualRow.index]
             // The row model can shrink during PP replacement before the virtualizer
@@ -1655,8 +1670,22 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
              </div>}
            </div>
         })}
-      </div>
-      {!sheet.data.rows.length && <div className="cost-grid-empty" role="status"><strong>No BOQ items yet</strong><span>Add a row or import an Excel Cost Load to get started.</span></div>}
+       </div>
+       {!sheet.data.rows.length && <div className="cost-grid-empty">
+         <strong>No BOQ items yet</strong>
+         <span>Add a row, import a Cost Load worksheet, or upload an original BOQ.</span>
+         <div className="cost-grid-empty-actions">
+           <button type="button" className="tool-button primary-tool-button" onClick={onAddFirstRow}>Add First Row</button>
+           <div className="cost-grid-empty-action">
+             <button type="button" className="tool-button" disabled={importExcelDisabled} onClick={onImportExcel}>Import Excel</button>
+             {importExcelDisabled && <small>{importExcelDisabledReason}</small>}
+           </div>
+           <div className="cost-grid-empty-action">
+             <button type="button" className="tool-button" disabled={uploadBoqDisabled} onClick={onUploadBoq}>Upload Original BOQ</button>
+             {uploadBoqDisabled && <small>{uploadBoqDisabledReason}</small>}
+           </div>
+         </div>
+       </div>}
       </div>
       {imagePreview&&<BoqImagePreview
         attachment={imagePreview}
@@ -1695,6 +1724,6 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
        findSelectionCandidate={findSelectionCandidate} setFindSelectionScope={setFindSelectionScope}
        onToggleReplace={() => setShowReplace((visible) => !visible)} findMessage={findMessage}
      />}
-    <div id="grid-edit-error" className="grid-status" aria-live="polite">{error || status || `${rowModel.length.toLocaleString()} rows`}</div>
+    <div id="grid-edit-error" className="grid-status" aria-live="polite">{error || status || (rowModel.length ? `${rowModel.length.toLocaleString()} rows` : '')}</div>
   </div>
 }

@@ -31,16 +31,36 @@ export function getInheritedCqbi(rows) {
 }
 
 /** Copy resource data while resolving normal quantities from the destination item. */
-export function copyResourcesToBoq(sourceRows, destinationRows, destinationCode, createRowId, { preserveDestinationCqbi = false } = {}) {
+export function copyResourcesToBoq(sourceRows, destinationRows, destinationCode, createRowId, { preserveDestinationCqbi = false, destinationRowIds = [] } = {}) {
   const sourceQuantity = getInheritedBoqQuantity(sourceRows)
   const destinationQuantity = getInheritedBoqQuantity(destinationRows)
   const destinationCqbi = preserveDestinationCqbi ? getInheritedCqbi(destinationRows) : null
-  return sourceRows.map((row) => {
-    const copy = { ...row, id: createRowId(), boqCode: destinationCode,
+  return sourceRows.map((row, index) => {
+    const copy = { ...row, id: destinationRowIds[index] ?? createRowId(), boqCode: destinationCode,
       ...(destinationRows[0]?.sourceItemId ? { sourceItemId: destinationRows[0].sourceItemId } : {}),
       ...(preserveDestinationCqbi ? { cqbi: destinationCqbi } : {}),
       boqQty: row.boqQty !== null && row.boqQty !== sourceQuantity ? row.boqQty : destinationQuantity }
     if (!destinationRows[0]?.sourceItemId) delete copy.sourceItemId
     return copy
   })
+}
+
+/** Plan a destination resource replacement while retaining imported item row identities. */
+export function planResourceReplacement(sourceRows, destinationRows, destinationCode, createRowId, { preserveDestinationCqbi = false } = {}) {
+  const rows = copyResourcesToBoq(sourceRows, destinationRows, destinationCode, createRowId, {
+    preserveDestinationCqbi,
+    destinationRowIds: destinationRows.map((row) => row.id),
+  })
+  const destinationItemId = destinationRows[0]?.sourceItemId
+  const replacementRows = rows.map((row, index) => {
+    const destinationRow = destinationRows[index]
+    const replacement = { ...row, id: destinationRow?.id ?? row.id }
+    if (destinationItemId) replacement.sourceItemId = destinationItemId
+    else delete replacement.sourceItemId
+    return replacement
+  })
+  return {
+    rows: replacementRows,
+    removedRowIds: destinationRows.slice(replacementRows.length).map((row) => row.id),
+  }
 }

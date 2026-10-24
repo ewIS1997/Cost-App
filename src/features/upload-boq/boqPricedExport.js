@@ -1,7 +1,7 @@
-import ExcelJS from 'exceljs'
 import { NUMERIC_ABSOLUTE_LIMIT } from '../../domain/constants.js'
 import { BOQ_COLUMN_FIELDS, normalizeBoqMapping, readBoqCodeCell, readBoqQuantityCell } from './boqWorkbookParse.js'
 import { assessBoqArchiveTargets, createPatchedBoqArchive } from './xlsxPricedArchive.js'
+import { loadXlsxWorkbookForInspection } from './xlsxWorkbookInspection.js'
 function cellAddress(column, row) {
   return `${column}${row}`
 }
@@ -127,8 +127,7 @@ export function applyArchiveTargetIssues(plan, targetIssues) {
 
 export async function inspectBoqPricedExport(originalBlob, metadata, pricingPlan) {
   if (!(originalBlob instanceof Blob)) throw new Error('The saved original BOQ file is unavailable.')
-  const workbook = new ExcelJS.Workbook()
-  await workbook.xlsx.load(await originalBlob.arrayBuffer())
+  const { workbook } = await loadXlsxWorkbookForInspection(await originalBlob.arrayBuffer())
   const plan = prepareBoqPricedExport(workbook, metadata, pricingPlan)
   const targetIssues = await assessBoqArchiveTargets(originalBlob, metadata, plan)
   return applyArchiveTargetIssues(plan, targetIssues)

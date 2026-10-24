@@ -17,6 +17,7 @@ import { normalizeReportRemark } from '../domain/reportRemarks.js'
 import { extractRfiCellPlainText, getAllRfiRows } from '../domain/rfiDocument.js'
 import { flushAllRfiProjects, flushRfiProject } from './rfiRepository.js'
 import { encodeBoqWorkbook, decodeBoqWorkbook } from '../domain/boqWorkbookBackup.js'
+import { migrateBackup } from './migrations.js'
 
 const now=()=>new Date().toISOString()
 const newest=(...values)=>values.reduce((a,b)=>Date.parse(a)>=Date.parse(b)?a:b)
@@ -57,7 +58,15 @@ function assertNoLinkedSheetReplacement(oldSheet, nextSheet, linkedWorkbook, int
     && authorized.oldRows.length === oldRows.length
     && authorized.oldRows.every((row, index) => row.id === oldRows[index].id && row.sourceItemId === oldRows[index].sourceItemId)
     && removed.length === authorized.removed.size && removed.every((row) => authorized.removed.has(row.id))
-    && nextRows.every((row) => previous.has(row.id) && !authorized.removed.has(row.id))
+    && nextRows.every((row) => {
+      const old = previous.get(row.id)
+      if (old) return !authorized.removed.has(row.id) && old.sourceItemId === row.sourceItemId
+      // Explicit replacement may add resource lines, but only under an imported
+      // item identity that survives this exact deletion operation.
+      if (!row.sourceItemId) return true
+      return oldRows.some((candidate) => candidate.sourceItemId === row.sourceItemId
+        && !authorized.removed.has(candidate.id) && normalizeBoqCode(candidate.boqCode) === normalizeBoqCode(row.boqCode))
+    })
   if (changedOwnership || (removed.some((row) => row.sourceItemId) || replacement) && !validDeletion) throw new Error('Whole-sheet replacement is blocked for a workbook-backed project. Delete selected rows using the explicit row deletion operation.')
 }
 function remapRfiDocument(document, projectId, imageIds, timestamp = now()) {
@@ -275,11 +284,11 @@ export async function renameProject(projectId,name) {
 export async function saveSheetAndProjectTimestamp(sheet,projectTimestamp=now(), intent) {
   const dataErrors = validateWorksheet(sheet.data)
   assertValid(dataErrors, 'Worksheet')
-  const moved = await database.transaction('rw', database.sheets, database.projects, database.attachments, database.boqWorkbooks, async () => {
+  const moved = await database.transaction('rw', database.sheets, database.projects, database.attachments, database.boqSheetWorkbooks, async () => {
     const oldSheet = await database.sheets.get(sheet.id)
     const project = await database.projects.get(sheet.projectId)
     if (!oldSheet||!project) throw new Error('Cannot save a sheet whose project or sheet no longer exists.')
-    assertNoLinkedSheetReplacement(oldSheet, sheet, await database.boqWorkbooks.get(sheet.projectId), intent)
+    assertNoLinkedSheetReplacement(oldSheet, sheet, await database.boqSheetWorkbooks.get(sheet.id), intent)
     const changed = await transitionAttachmentsInTransaction(sheet.id, oldSheet.data.rows, sheet.data.rows)
     const timestamp = newest(projectTimestamp, now(), oldSheet.updatedAt, project.updatedAt)
     await database.sheets.put({ ...sheet, updatedAt: newest(timestamp, sheet.updatedAt) })
@@ -294,13 +303,12 @@ export async function saveSheetsAndProjectTimestamp(sheets,projectTimestamp=now(
   for (const sheet of sheets) assertValid(validateWorksheet(sheet.data), 'Worksheet')
   const projectId = sheets[0].projectId
   if (sheets.some((sheet) => sheet.projectId !== projectId)) throw new Error('A grouped save cannot span projects.')
-  const movedSheetIds = await database.transaction('rw', database.sheets, database.projects, database.attachments, database.boqWorkbooks, async () => {
+  const movedSheetIds = await database.transaction('rw', database.sheets, database.projects, database.attachments, database.boqSheetWorkbooks, async () => {
     const project = await database.projects.get(projectId)
     if (!project) throw new Error('Cannot save sheets whose project no longer exists.')
     const oldSheets = await Promise.all(sheets.map((sheet) => database.sheets.get(sheet.id)))
     if (oldSheets.some((sheet) => !sheet)) throw new Error('Cannot save a grouped change because a worksheet no longer exists.')
-    const linkedWorkbook = await database.boqWorkbooks.get(projectId)
-    sheets.forEach((sheet, index) => assertNoLinkedSheetReplacement(oldSheets[index], sheet, linkedWorkbook, intents.get(sheet.id)))
+    for (let index = 0; index < sheets.length; index += 1) assertNoLinkedSheetReplacement(oldSheets[index], sheets[index], await database.boqSheetWorkbooks.get(sheets[index].id), intents.get(sheets[index].id))
     const moved = []
     for (let index = 0; index < sheets.length; index++) {
       if (await transitionAttachmentsInTransaction(sheets[index].id, oldSheets[index].data.rows, sheets[index].data.rows)) moved.push(sheets[index].id)
@@ -316,13 +324,14 @@ export async function saveSheetsAndProjectTimestamp(sheets,projectTimestamp=now(
 /** Persist a Project Summary edit, including project-level unassigned items and image ownership, atomically. */
 export async function saveReportTableChanges({ project, sheets, attachmentMoves = [] }) {
   if (!project?.id) throw new Error('A Report edit requires an active project.')
-  const movedSheetIds = await database.transaction('rw', database.projects, database.sheets, database.attachments, database.attachmentBlobs, database.boqWorkbooks, async () => {
+  const movedSheetIds = await database.transaction('rw', database.projects, database.sheets, database.attachments, database.attachmentBlobs, database.boqSheetWorkbooks, async () => {
     const storedProject = await database.projects.get(project.id)
     if (!storedProject) throw new Error('The active project no longer exists.')
     const storedSheets = await database.sheets.where('projectId').equals(project.id).toArray()
     const replacements = new Map(sheets.map((sheet) => [sheet.id, sheet]))
     const finalSheets = storedSheets.map((sheet) => replacements.get(sheet.id) ?? sheet)
-    if (await database.boqWorkbooks.get(project.id)) {
+    const linkedWorkbooks = await database.boqSheetWorkbooks.where('projectId').equals(project.id).toArray()
+    if (linkedWorkbooks.length) {
       const priorLinkedRows = storedSheets.flatMap((sheet) => sheet.data.rows.filter((row) => row.sourceItemId))
         .concat((storedProject.unassignedItems ?? []).flatMap((item) => (item.rows ?? []).filter((row) => row.sourceItemId)))
       const nextLinkedRows = finalSheets.flatMap((sheet) => sheet.data.rows.filter((row) => row.sourceItemId))
@@ -335,7 +344,24 @@ export async function saveReportTableChanges({ project, sheets, attachmentMoves 
     const moveSnapshots = []
     for (const move of attachmentMoves) {
       if (!move.fromSheetId || !move.toSheetId || (move.fromSheetId === move.toSheetId && normalizeBoqCode(move.fromCode) === normalizeBoqCode(move.toCode))) continue
-      const source = await database.attachments.where('[sheetId+boqCode]').equals([move.fromSheetId, normalizeBoqCode(move.fromCode)]).toArray()
+      const sourceGroup = await database.attachments.where('[sheetId+boqCode]').equals([move.fromSheetId, normalizeBoqCode(move.fromCode)]).toArray()
+      const selectedRowIds = new Set(move.rowIds ?? [])
+      const source = []
+      for (const attachment of sourceGroup) {
+        if (!Array.isArray(attachment.itemRowIds)) {
+          if (sourceGroup.length > 1) throw new Error(`Images for BOQ item ${move.fromCode} have ambiguous ownership and cannot be moved safely.`)
+          source.push(attachment)
+          continue
+        }
+
+        const ownerRowIds = attachment.itemRowIds
+        if (!ownerRowIds.length) throw new Error(`Images for BOQ item ${move.fromCode} have no resource-row ownership and cannot be moved safely.`)
+        const matchingOwnerCount = ownerRowIds.filter((rowId) => selectedRowIds.has(rowId)).length
+        if (matchingOwnerCount > 0 && matchingOwnerCount < ownerRowIds.length) {
+          throw new Error(`Image ownership for BOQ item ${move.fromCode} is shared across resource rows and cannot be moved safely.`)
+        }
+        if (matchingOwnerCount === ownerRowIds.length && ownerRowIds.length > 0) source.push(attachment)
+      }
       const target = await database.attachments.where('[sheetId+boqCode]').equals([move.toSheetId, normalizeBoqCode(move.toCode)]).toArray()
       moveSnapshots.push({ move, source, nextPosition: target.reduce((max, item) => Math.max(max, item.position), -1) + 1 })
     }
@@ -403,12 +429,20 @@ export async function duplicateSheet(sheetId,name) {
   })
 }
 export async function deleteSheet(sheetId) {
-  return database.transaction('rw',database.projects,database.sheets,database.attachments,database.attachmentBlobs,async()=>{
+  return database.transaction('rw',database.projects,database.sheets,database.attachments,database.attachmentBlobs,database.boqSheetWorkbooks,database.boqWorkbookBlobs,async()=>{
     const sheet=await database.sheets.get(sheetId); if(!sheet) return null
     const project=await database.projects.get(sheet.projectId); const sheets=(await database.sheets.where('projectId').equals(sheet.projectId).toArray()).sort((a,b)=>a.position-b.position)
     if(sheets.length===1) throw new Error('The only sheet in a project cannot be deleted.')
+    const linkedWorkbook = await database.boqSheetWorkbooks.get(sheetId)
+    if (linkedWorkbook) {
+      const ids = new Set(linkedWorkbook.references.map((reference) => reference.sourceItemId))
+      if (sheets.some((item) => item.id !== sheetId && item.data.rows.some((row) => ids.has(row.sourceItemId))) || (project.unassignedItems ?? []).some((item) => ids.has(item.sourceItemId) || item.rows?.some((row) => ids.has(row.sourceItemId)))) throw new Error('Cannot delete this worksheet while its imported BOQ items are on another worksheet or in Unassigned.')
+    }
+    const workbookRecords = await database.boqSheetWorkbooks.where('projectId').equals(sheet.projectId).toArray()
+    const foreignSourceIds = new Set(workbookRecords.filter((record) => record.sheetId !== sheetId).flatMap((record) => record.references.map((reference) => reference.sourceItemId)))
+    if (sheet.data.rows.some((row) => foreignSourceIds.has(row.sourceItemId))) throw new Error('Cannot delete this worksheet while it contains imported items owned by another worksheet BOQ.')
     const rest=sheets.filter((s)=>s.id!==sheetId).map((s,index)=>({...s,position:index})); const active=project.activeSheetId===sheetId?rest[Math.min(sheet.position,rest.length-1)].id:project.activeSheetId; const timestamp=newest(now(),project.updatedAt)
-    const attachmentIds=await database.attachments.where('sheetId').equals(sheetId).primaryKeys();await database.attachmentBlobs.bulkDelete(attachmentIds);await database.attachments.bulkDelete(attachmentIds); await database.sheets.delete(sheetId); await database.sheets.bulkPut(rest.map((s)=>({...s,updatedAt:timestamp})))
+    const attachmentIds=await database.attachments.where('sheetId').equals(sheetId).primaryKeys();await database.attachmentBlobs.bulkDelete(attachmentIds);await database.attachments.bulkDelete(attachmentIds); if(linkedWorkbook){await database.boqSheetWorkbooks.delete(sheetId);await database.boqWorkbookBlobs.delete(linkedWorkbook.workbookId)} await database.sheets.delete(sheetId); await database.sheets.bulkPut(rest.map((s)=>({...s,updatedAt:timestamp})))
     const unassignedItems=(project.unassignedItems??[]).map((item)=>item.attachmentSheetId===sheetId?{...item,attachmentSheetId:null,attachmentCode:''}:item)
     await database.projects.put({...project,unassignedItems,activeSheetId:active,updatedAt:timestamp}); return active
   })
@@ -419,11 +453,11 @@ export async function duplicateProject(projectId,name) {
   const timestamp=now(), projectMap=new Map([[source.project.id,createId()]]), sheetMap=new Map(source.sheets.map((s)=>[s.id,createId()]))
   const sheets=source.sheets.map((s)=>({...structuredClone(s),id:sheetMap.get(s.id),projectId:projectMap.get(source.project.id),data:cloneWithNewRowIds(s.data),createdAt:timestamp,updatedAt:timestamp}))
   const assemblies=source.assemblies.map((assembly)=>({...structuredClone(assembly),id:createId(),projectId:projectMap.get(source.project.id),createdAt:timestamp,updatedAt:timestamp}))
-  const sourceBoq = await database.boqWorkbooks.get(projectId)
-  const sourceBoqBlob = sourceBoq ? await database.boqWorkbookBlobs.get(sourceBoq.workbookId) : null
-  if (sourceBoq && !sourceBoqBlob?.blob) throw new Error('The original BOQ workbook is missing; project duplication was cancelled.')
-  const workbookId = sourceBoq ? createId() : null
-  const sourceIds = new Set([...(sourceBoq?.references ?? []).map((reference) => reference.sourceItemId), ...source.sheets.flatMap((item) => item.data.rows.map((row) => row.sourceItemId).filter(Boolean)), ...(source.project.unassignedItems ?? []).map((item) => item.sourceItemId).filter(Boolean)])
+  const sourceBoqs = await database.boqSheetWorkbooks.where('projectId').equals(projectId).toArray()
+  const sourceBoqBlobs = new Map(await Promise.all(sourceBoqs.map(async (metadata) => [metadata.workbookId, await database.boqWorkbookBlobs.get(metadata.workbookId)])))
+  if (sourceBoqs.some((metadata) => !sourceBoqBlobs.get(metadata.workbookId)?.blob)) throw new Error('An original BOQ workbook is missing; project duplication was cancelled.')
+  const workbookIds = new Map(sourceBoqs.map((metadata) => [metadata.workbookId, createId()]))
+  const sourceIds = new Set([...sourceBoqs.flatMap((boq) => boq.references.map((reference) => reference.sourceItemId)), ...source.sheets.flatMap((item) => item.data.rows.map((row) => row.sourceItemId).filter(Boolean)), ...(source.project.unassignedItems ?? []).map((item) => item.sourceItemId).filter(Boolean)])
   const sourceItemIds = new Map([...sourceIds].map((id) => [id, createId()]))
   for (const copy of sheets) {
     copy.data.rows = copy.data.rows.map((row) => row.sourceItemId ? { ...row, sourceItemId: sourceItemIds.get(row.sourceItemId) } : row)
@@ -437,8 +471,8 @@ export async function duplicateProject(projectId,name) {
   source.project.unassignedItems?.forEach((item)=>item.rows.forEach((row)=>rowIdMap.set(row.id,createId())))
   const project={...source.project,id:projectMap.get(source.project.id),unassignedItems:(source.project.unassignedItems??[]).map((item)=>({...structuredClone(item),id:createId(),...(item.sourceItemId?{sourceItemId:sourceItemIds.get(item.sourceItemId)}:{}),attachmentSheetId:sheetMap.get(item.attachmentSheetId)??null,rows:item.rows.map((row)=>({...row,id:rowIdMap.get(row.id),...(row.sourceItemId?{sourceItemId:sourceItemIds.get(row.sourceItemId)}:{})}))})),name,routeSlug:createUniqueProjectRouteSlug(name,await database.projects.toArray()),routeAliases:[],activeSheetId:sheetMap.get(source.project.activeSheetId),createdAt:timestamp,updatedAt:timestamp}
   assertValid(validateProject(project,sheets),'Duplicated project')
-  const clonedBoq = sourceBoq ? { ...structuredClone(sourceBoq), projectId: project.id, workbookId, references: sourceBoq.references.map((reference) => ({ ...reference, workbookId, sourceItemId: sourceItemIds.get(reference.sourceItemId) })) } : null
-  await database.transaction('rw',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.rfiDocuments,database.rfiImageBlobs,database.boqWorkbooks,database.boqWorkbookBlobs,async()=>{
+   const clonedBoqs = sourceBoqs.map((boq) => { const workbookId = workbookIds.get(boq.workbookId); return { ...structuredClone(boq), projectId: project.id, sheetId: sheetMap.get(boq.sheetId), workbookId, references: boq.references.map((reference) => ({ ...reference, workbookId, sourceItemId: sourceItemIds.get(reference.sourceItemId) })) } })
+  await database.transaction('rw',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.rfiDocuments,database.rfiImageBlobs,database.boqSheetWorkbooks,database.boqWorkbookBlobs,async()=>{
     const sourceRfi=await database.rfiDocuments.get(projectId)
     const sourceRfiImages=await database.rfiImageBlobs.where('projectId').equals(projectId).toArray()
     const rfiImageIds=new Map(sourceRfiImages.map((image)=>[image.id,createId()]))
@@ -446,11 +480,11 @@ export async function duplicateProject(projectId,name) {
     const rfiImages=sourceRfiImages.map((image)=>({...image,id:rfiImageIds.get(image.id),projectId:project.id,createdAt:timestamp}))
     const metadata=[],imageBlobs=[]
      for(const original of source.sheets){const target=sheets.find((sheet)=>sheet.id===sheetMap.get(original.id));const copies=await duplicateSheetAttachments(original,target,rowIdMap);metadata.push(...copies.metadata);imageBlobs.push(...copies.imageBlobs)}
-     await database.projects.add(project);await database.sheets.bulkAdd(sheets);if(assemblies.length)await database.assemblies.bulkAdd(assemblies);if(metadata.length)await database.attachments.bulkAdd(metadata);if(imageBlobs.length)await database.attachmentBlobs.bulkAdd(imageBlobs);if(rfiDocument)await database.rfiDocuments.add(rfiDocument);if(rfiImages.length)await database.rfiImageBlobs.bulkAdd(rfiImages);if(clonedBoq){await database.boqWorkbooks.add(clonedBoq);await database.boqWorkbookBlobs.add({workbookId,projectId:project.id,blob:sourceBoqBlob.blob})}
+   await database.projects.add(project);await database.sheets.bulkAdd(sheets);if(assemblies.length)await database.assemblies.bulkAdd(assemblies);if(metadata.length)await database.attachments.bulkAdd(metadata);if(imageBlobs.length)await database.attachmentBlobs.bulkAdd(imageBlobs);if(rfiDocument)await database.rfiDocuments.add(rfiDocument);if(rfiImages.length)await database.rfiImageBlobs.bulkAdd(rfiImages);if(clonedBoqs.length){await database.boqSheetWorkbooks.bulkAdd(clonedBoqs);await database.boqWorkbookBlobs.bulkAdd(clonedBoqs.map((boq,index)=>({workbookId:boq.workbookId,projectId:project.id,blob:sourceBoqBlobs.get(sourceBoqs[index].workbookId).blob}))) }
   })
   return {project,sheets,assemblies}
 }
-export async function deleteProject(projectId) { await flushRfiProject(projectId); return database.transaction('rw',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.rfiDocuments,database.rfiImageBlobs,database.boqWorkbooks,database.boqWorkbookBlobs,async()=>{await database.sheets.where('projectId').equals(projectId).delete();await database.assemblies.where('projectId').equals(projectId).delete();await database.attachments.where('projectId').equals(projectId).delete();await database.attachmentBlobs.where('projectId').equals(projectId).delete();await database.rfiDocuments.delete(projectId);await database.rfiImageBlobs.where('projectId').equals(projectId).delete();await database.boqWorkbookBlobs.where('projectId').equals(projectId).delete();await database.boqWorkbooks.delete(projectId);await database.projects.delete(projectId)}) }
+export async function deleteProject(projectId) { await flushRfiProject(projectId); return database.transaction('rw',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.rfiDocuments,database.rfiImageBlobs,database.boqSheetWorkbooks,database.boqWorkbookBlobs,async()=>{await database.sheets.where('projectId').equals(projectId).delete();await database.assemblies.where('projectId').equals(projectId).delete();await database.attachments.where('projectId').equals(projectId).delete();await database.attachmentBlobs.where('projectId').equals(projectId).delete();await database.rfiDocuments.delete(projectId);await database.rfiImageBlobs.where('projectId').equals(projectId).delete();await database.boqWorkbookBlobs.where('projectId').equals(projectId).delete();await database.boqSheetWorkbooks.where('projectId').equals(projectId).delete();await database.projects.delete(projectId)}) }
 export async function readSettings() { let settings=await database.settings.get('app'); if(!settings){settings=createAppSettings();await database.settings.add(settings)} else if(settings.schemaVersion===1||settings.schemaVersion===2) { settings=migrateAppSettings(settings); await database.settings.put(settings) } assertValid(validateSettings(settings),'Persisted settings'); return settings }
 export async function writeSettings(settings) { assertValid(validateSettings(settings),'Settings'); await database.settings.put(settings); return settings }
 
@@ -826,25 +860,27 @@ if (typeof window!=='undefined') window.addEventListener('pagehide',()=>{saveCoo
 export async function exportProjectSnapshot(projectId) {
   await flushRfiProject(projectId)
   await saveCoordinator.flushProject(projectId)
-  const snapshot=await database.transaction('r',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.rfiDocuments,database.rfiImageBlobs,database.boqWorkbooks,database.boqWorkbookBlobs,async()=>{
+  const snapshot=await database.transaction('r',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.rfiDocuments,database.rfiImageBlobs,database.boqSheetWorkbooks,database.boqWorkbookBlobs,async()=>{
     const loaded=await loadProjectWithSheets(projectId)
     if(!loaded)return null
     const metadata=await database.attachments.where('projectId').equals(projectId).toArray()
     const rfiDocuments=await database.rfiDocuments.where('projectId').equals(projectId).toArray()
     const rfiImageRecords=await database.rfiImageBlobs.where('projectId').equals(projectId).toArray()
-    const boqMetadata=await database.boqWorkbooks.get(projectId)
-    const boqBlob=boqMetadata?await database.boqWorkbookBlobs.get(boqMetadata.workbookId):null
-    return {...loaded,attachments:await hydrateAttachments(metadata),rfiDocuments,rfiImageRecords,boqRecord:boqMetadata&&boqBlob?{metadata:boqMetadata,blobRecord:boqBlob}:null}
+    const boqMetadata=await database.boqSheetWorkbooks.where('projectId').equals(projectId).toArray()
+    const boqBlobs=await Promise.all(boqMetadata.map((record)=>database.boqWorkbookBlobs.get(record.workbookId)))
+    const boqRecords=boqMetadata.map((record,index)=>({metadata:record,blobRecord:boqBlobs[index]}))
+    if (boqRecords.some((record)=>!record.blobRecord)) throw new Error('An original BOQ workbook is unavailable; project export was cancelled.')
+    return {...loaded,attachments:await hydrateAttachments(metadata),rfiDocuments,rfiImageRecords,boqRecords}
   })
   if(!snapshot)return null
-  const {rfiImageRecords,boqRecord,...rest}=snapshot
-  return {...rest,attachments:await Promise.all(snapshot.attachments.map(encodeAttachmentForBackup)),rfiImages:await Promise.all(rfiImageRecords.map(encodeRfiImageForBackup)),boqWorkbook:boqRecord?await encodeBoqWorkbook(boqRecord.metadata,boqRecord.blobRecord):null}
+  const {rfiImageRecords,boqRecords,...rest}=snapshot
+  return {...rest,attachments:await Promise.all(snapshot.attachments.map(encodeAttachmentForBackup)),rfiImages:await Promise.all(rfiImageRecords.map(encodeRfiImageForBackup)),boqWorkbooks:await Promise.all(boqRecords.map((record)=>encodeBoqWorkbook(record.metadata,record.blobRecord)))}
 }
 export async function exportAllProjectsSnapshot() {
   await flushAllRfiProjects()
   await saveCoordinator.flushAll()
   const settings = await readSettings()
-  const snapshot = await database.transaction('r', database.projects, database.sheets, database.assemblies, database.attachments, database.attachmentBlobs, database.settings, database.rfiDocuments, database.rfiImageBlobs, database.boqWorkbooks, database.boqWorkbookBlobs, async () => {
+  const snapshot = await database.transaction('r', database.projects, database.sheets, database.assemblies, database.attachments, database.attachmentBlobs, database.settings, database.rfiDocuments, database.rfiImageBlobs, database.boqSheetWorkbooks, database.boqWorkbookBlobs, async () => {
     const metadata = await database.attachments.toArray()
     return {
       projects: await database.projects.toArray(),
@@ -853,7 +889,7 @@ export async function exportAllProjectsSnapshot() {
       attachments: await hydrateAttachments(metadata),
       rfiDocuments: await database.rfiDocuments.toArray(),
       rfiImageRecords: await database.rfiImageBlobs.toArray(),
-      boqMetadataRecords: await database.boqWorkbooks.toArray(),
+      boqMetadataRecords: await database.boqSheetWorkbooks.toArray(),
       boqBlobRecords: await database.boqWorkbookBlobs.toArray(),
       settings,
     }
@@ -864,12 +900,13 @@ export async function exportAllProjectsSnapshot() {
   return { ...rest, attachments: await Promise.all(snapshot.attachments.map(encodeAttachmentForBackup)), rfiImages: await Promise.all(rfiImageRecords.map(encodeRfiImageForBackup)), boqWorkbooks }
 }
 export async function importProjectAsNew(backup) {
+  backup = migrateBackup(backup)
   await ensureRemarkWordHistoryInitialized()
   assertValid(validateProjectBackup(backup), 'Project backup')
   const timestamp = now(), projectId = createId(), sheetIds = new Map(backup.sheets.map((s) => [s.id, createId()]))
   const sheets = backup.sheets.map((s, index) => ({ ...structuredClone(s), id: sheetIds.get(s.id), projectId, position: index, data: cloneWithNewRowIds(s.data), createdAt: timestamp, updatedAt: timestamp }))
-  const decodedBoq = backup.boqWorkbook ? decodeBoqWorkbook(backup.boqWorkbook) : null
-  const importedSourceIds = new Set([...sheets.flatMap((sheet) => sheet.data.rows.map((row) => row.sourceItemId).filter(Boolean)), ...(backup.project.unassignedItems ?? []).map((item) => item.sourceItemId).filter(Boolean), ...(decodedBoq?.metadata.references ?? []).map((reference) => reference.sourceItemId)])
+    const decodedBoqs = (backup.boqWorkbooks ?? []).map((value) => decodeBoqWorkbook(value))
+  const importedSourceIds = new Set([...sheets.flatMap((sheet) => sheet.data.rows.map((row) => row.sourceItemId).filter(Boolean)), ...(backup.project.unassignedItems ?? []).map((item) => item.sourceItemId).filter(Boolean), ...decodedBoqs.flatMap((boq) => boq.metadata.references.map((reference) => reference.sourceItemId))])
   const sourceIdMap = new Map([...importedSourceIds].map((id) => [id, createId()]))
   for (const sheet of sheets) {
     sheet.data.rows = sheet.data.rows.map((row) => row.sourceItemId ? { ...row, sourceItemId: sourceIdMap.get(row.sourceItemId) } : row)
@@ -892,9 +929,8 @@ export async function importProjectAsNew(backup) {
    backup.project.unassignedItems?.forEach((item)=>item.rows.forEach((row)=>unassignedRowIds.set(row.id,createId())))
    const project = { ...backup.project, id: projectId, unassignedItems:(backup.project.unassignedItems??[]).map((item)=>({...structuredClone(item),id:createId(),...(item.sourceItemId?{sourceItemId:sourceIdMap.get(item.sourceItemId)}:{}),attachmentSheetId:sheetIds.get(item.attachmentSheetId)??null,rows:item.rows.map((row)=>({...row,id:unassignedRowIds.get(row.id),...(row.sourceItemId?{sourceItemId:sourceIdMap.get(row.sourceItemId)}:{})}))})), routeSlug: createUniqueProjectRouteSlug(backup.project.name, await database.projects.toArray()), routeAliases: [], activeSheetId: sheetIds.get(backup.project.activeSheetId), createdAt: timestamp, updatedAt: timestamp }
    assertValid(validateProject(project, sheets), 'Imported project')
-   const importedBoq = decodedBoq ? { metadata: { ...decodedBoq.metadata, projectId, workbookId: createId(), references: decodedBoq.metadata.references.map((reference) => ({ ...reference, sourceItemId: sourceIdMap.get(reference.sourceItemId), workbookId: null })) }, blob: decodedBoq.blobRecord.blob } : null
-   if (importedBoq) importedBoq.metadata.references = importedBoq.metadata.references.map((reference) => ({ ...reference, workbookId: importedBoq.metadata.workbookId }))
-   await database.transaction('rw', database.projects, database.sheets, database.assemblies, database.attachments, database.attachmentBlobs, database.learnedRemarkWords, database.learnedRemarkPhrases, database.rfiDocuments, database.rfiImageBlobs, database.boqWorkbooks, database.boqWorkbookBlobs, async () => {
+    const importedBoqs = decodedBoqs.map((decoded) => { const workbookId = createId(); const metadata = { ...decoded.metadata, projectId, sheetId: sheetIds.get(decoded.metadata.sheetId) ?? sheetIds.get(backup.sheets[0]?.id), workbookId, references: decoded.metadata.references.map((reference) => ({ ...reference, sourceItemId: sourceIdMap.get(reference.sourceItemId), workbookId })) }; return { metadata, blob: decoded.blobRecord.blob } })
+    await database.transaction('rw', database.projects, database.sheets, database.assemblies, database.attachments, database.attachmentBlobs, database.learnedRemarkWords, database.learnedRemarkPhrases, database.rfiDocuments, database.rfiImageBlobs, database.boqSheetWorkbooks, database.boqWorkbookBlobs, async () => {
     await database.projects.add(project)
     await database.sheets.bulkAdd(sheets)
     if (assemblies.length) await database.assemblies.bulkAdd(assemblies)
@@ -908,7 +944,7 @@ export async function importProjectAsNew(backup) {
     if (split.imageBlobs.length) await database.attachmentBlobs.bulkAdd(split.imageBlobs)
     if (rfiDocuments.length) await database.rfiDocuments.bulkAdd(rfiDocuments)
      if (rfiImages.length) await database.rfiImageBlobs.bulkAdd(rfiImages)
-     if (importedBoq) { await database.boqWorkbooks.add(importedBoq.metadata); await database.boqWorkbookBlobs.add({ workbookId: importedBoq.metadata.workbookId, projectId, blob: importedBoq.blob }) }
+      if (importedBoqs.length) { await database.boqSheetWorkbooks.bulkAdd(importedBoqs.map((item) => item.metadata)); await database.boqWorkbookBlobs.bulkAdd(importedBoqs.map((item) => ({ workbookId: item.metadata.workbookId, projectId, blob: item.blob }))) }
     await upsertLearnedWordRecords(database.learnedRemarkWords, importedWordRecords)
     for (const incoming of importedPhraseRecords) {
       const existing = await database.learnedRemarkPhrases.get(incoming.key)
@@ -918,6 +954,7 @@ export async function importProjectAsNew(backup) {
   return { project, sheets, assemblies }
 }
 export async function replaceAllProjects(backup) {
+  backup = migrateBackup(backup)
   await flushAllRfiProjects()
   if (backup?.settings?.schemaVersion === 1 || backup?.settings?.schemaVersion === 2) backup = { ...backup, settings: migrateAppSettings(backup.settings) }
   assertValid(validateAllProjectsBackup(backup), 'All-projects backup')
@@ -931,7 +968,7 @@ export async function replaceAllProjects(backup) {
   await verifyRfiImageBlobs(rfiImages)
   const restoredWordRecords = [...collectRemarkWordRecordsFromSheets(backup.sheets), ...collectRemarkWordRecordsFromRfi(rfiDocuments)]
   const restoredPhraseRecords = collectRemarkPhraseRecordsFromRfi(rfiDocuments)
-  await database.transaction('rw', database.projects, database.sheets, database.assemblies, database.attachments, database.attachmentBlobs, database.settings, database.learnedRemarkWords, database.learnedRemarkPhrases, database.remarkWordHistoryMeta, database.rfiDocuments, database.rfiImageBlobs, database.boqWorkbooks, database.boqWorkbookBlobs, async () => {
+  await database.transaction('rw', database.projects, database.sheets, database.assemblies, database.attachments, database.attachmentBlobs, database.settings, database.learnedRemarkWords, database.learnedRemarkPhrases, database.remarkWordHistoryMeta, database.rfiDocuments, database.rfiImageBlobs, database.boqSheetWorkbooks, database.boqWorkbookBlobs, async () => {
     await database.projects.clear()
     await database.sheets.clear()
     await database.assemblies.clear()
@@ -939,7 +976,7 @@ export async function replaceAllProjects(backup) {
     await database.attachmentBlobs.clear()
     await database.rfiDocuments.clear()
     await database.rfiImageBlobs.clear()
-    await database.boqWorkbooks.clear(); await database.boqWorkbookBlobs.clear()
+    await database.boqSheetWorkbooks.clear(); await database.boqWorkbookBlobs.clear()
     await database.settings.clear()
     await database.learnedRemarkWords.clear()
     await database.remarkWordHistoryMeta.clear()
@@ -950,7 +987,7 @@ export async function replaceAllProjects(backup) {
     if (attachments.imageBlobs.length) await database.attachmentBlobs.bulkAdd(attachments.imageBlobs)
     if (rfiDocuments.length) await database.rfiDocuments.bulkAdd(rfiDocuments)
     if (rfiImages.length) await database.rfiImageBlobs.bulkAdd(rfiImages)
-    if (restoredBoq.length) { await database.boqWorkbooks.bulkAdd(restoredBoq.map((item) => item.metadata)); await database.boqWorkbookBlobs.bulkAdd(restoredBoq.map((item) => item.blobRecord)) }
+    if (restoredBoq.length) { await database.boqSheetWorkbooks.bulkAdd(restoredBoq.map((item) => item.metadata)); await database.boqWorkbookBlobs.bulkAdd(restoredBoq.map((item) => item.blobRecord)) }
     await database.settings.put(backup.settings)
     await upsertLearnedWordRecords(database.learnedRemarkWords, restoredWordRecords)
     await database.remarkWordHistoryMeta.put({ key: REMARK_WORD_BACKFILL_KEY, completedAt: now() })
@@ -964,8 +1001,8 @@ export async function replaceAllProjects(backup) {
 }
 export async function deleteAllLocalData() {
   await flushAllRfiProjects()
-  await database.transaction('rw',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.settings,database.learnedRemarkPhrases,database.learnedRemarkWords,database.remarkWordHistoryMeta,database.rfiDocuments,database.rfiImageBlobs,database.boqWorkbooks,database.boqWorkbookBlobs,async()=>{
-    await database.projects.clear(); await database.sheets.clear(); await database.assemblies.clear(); await database.attachments.clear();await database.attachmentBlobs.clear();await database.rfiDocuments.clear();await database.rfiImageBlobs.clear();await database.boqWorkbooks.clear();await database.boqWorkbookBlobs.clear(); await database.settings.clear(); await database.learnedRemarkPhrases.clear(); await database.learnedRemarkWords.clear(); await database.remarkWordHistoryMeta.clear()
+  await database.transaction('rw',database.projects,database.sheets,database.assemblies,database.attachments,database.attachmentBlobs,database.settings,database.learnedRemarkPhrases,database.learnedRemarkWords,database.remarkWordHistoryMeta,database.rfiDocuments,database.rfiImageBlobs,database.boqSheetWorkbooks,database.boqWorkbookBlobs,async()=>{
+    await database.projects.clear(); await database.sheets.clear(); await database.assemblies.clear(); await database.attachments.clear();await database.attachmentBlobs.clear();await database.rfiDocuments.clear();await database.rfiImageBlobs.clear();await database.boqSheetWorkbooks.clear();await database.boqWorkbookBlobs.clear(); await database.settings.clear(); await database.learnedRemarkPhrases.clear(); await database.learnedRemarkWords.clear(); await database.remarkWordHistoryMeta.clear()
   })
 }
 

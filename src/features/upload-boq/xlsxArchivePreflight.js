@@ -132,7 +132,7 @@ export function preflightXlsxArchive(buffer, limits = XLSX_ARCHIVE_LIMITS) {
   return { entryCount, totalUncompressedBytes, workbookXml, entries }
 }
 
-export async function preflightXlsxDefinedNames(buffer, workbookXml, limits = XLSX_ARCHIVE_LIMITS) {
+export async function preflightXlsxDefinedNames(buffer, workbookXml, limits = XLSX_ARCHIVE_LIMITS, { allowExcess = false } = {}) {
   if (!workbookXml) rejectArchive('the archive does not contain xl/workbook.xml.')
   const compressed = new Uint8Array(buffer, workbookXml.compressedOffset, workbookXml.compressedSize)
   let stream
@@ -166,7 +166,7 @@ export async function preflightXlsxDefinedNames(buffer, workbookXml, limits = XL
       }
       parser.write(decoder.decode(value, { stream: true }))
       if (parseError) rejectArchive('workbook metadata XML is malformed.')
-      if (definedNameCount > limits.maxDefinedNames) {
+      if (!allowExcess && definedNameCount > limits.maxDefinedNames) {
         rejectArchive(`the workbook contains more than ${limits.maxDefinedNames.toLocaleString()} Excel defined names.`, 'TOO_MANY_DEFINED_NAMES')
       }
     }

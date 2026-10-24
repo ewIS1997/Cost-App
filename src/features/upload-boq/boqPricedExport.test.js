@@ -359,6 +359,23 @@ test('patched archive retains unrelated OOXML parts and preserves target formatt
   assert.deepEqual(new Uint8Array(await original.arrayBuffer()), new Uint8Array(originalBytes))
 })
 
+test('priced export handles excessive defined names without changing the original workbook metadata', async () => {
+  const { workbook } = await fixture()
+  for (let index = 0; index < 5001; index += 1) workbook.definedNames.add("'BOQ'!$A$1", `export_name_${index}`)
+  const original = new Blob([await workbook.xlsx.writeBuffer()])
+  const originalBytes = await original.arrayBuffer()
+  const beforeArchive = preflightXlsxArchive(originalBytes)
+  const beforeNames = await readXlsxEntry(originalBytes, beforeArchive.workbookXml, 16 * 1024 * 1024)
+
+  const inspected = await inspectBoqPricedExport(original, metadata, pricing)
+  assert.equal(inspected.readyCount, 2)
+  const result = await buildBoqPricedWorkbook(original, metadata, pricing)
+  const afterArchive = preflightXlsxArchive(result.buffer)
+  const afterNames = await readXlsxEntry(result.buffer, afterArchive.workbookXml, 16 * 1024 * 1024)
+  assert.deepEqual(afterNames, beforeNames)
+  assert.deepEqual(new Uint8Array(await original.arrayBuffer()), new Uint8Array(originalBytes))
+})
+
 test('inserts absent mapped cells in column order and preserves the worksheet dimension', async () => {
   const { workbook } = await fixture()
   const sheet = workbook.getWorksheet('BOQ')

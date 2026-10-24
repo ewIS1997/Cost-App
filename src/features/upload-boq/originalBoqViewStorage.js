@@ -3,9 +3,9 @@ import { BOQ_ROW_FILTERS } from './boqWorksheetView.js'
 export const ORIGINAL_BOQ_VIEW_VERSION = 1
 export const ORIGINAL_BOQ_DEFAULT_ZOOM = 1
 
-export function originalBoqViewStorageKey(projectId, worksheetIndex) {
+export function originalBoqViewStorageKey(projectId, worksheetIndex, workbookId = null) {
   if (!projectId || !Number.isSafeInteger(Number(worksheetIndex)) || Number(worksheetIndex) < 0) return null
-  return `original-boq-view:v${ORIGINAL_BOQ_VIEW_VERSION}:${encodeURIComponent(String(projectId))}:${Number(worksheetIndex)}`
+  return `original-boq-view:v${ORIGINAL_BOQ_VIEW_VERSION}:${encodeURIComponent(String(projectId))}:${encodeURIComponent(String(workbookId ?? 'legacy'))}:${Number(worksheetIndex)}`
 }
 
 function validRange(range) {

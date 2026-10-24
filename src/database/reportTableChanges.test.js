@@ -4,7 +4,19 @@ import test from 'node:test'
 import { database } from './database.js'
 import { duplicateProject, exportProjectSnapshot, importProjectAsNew, saveReportTableChanges } from './repositories.js'
 import { createBlankRow, createProjectRecord, createSheetRecord } from '../domain/normalization.js'
+import { planUnassignedReportAssignment } from '../domain/reportAssignment.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
+
+const reportBase = (state) => ({
+  projectId: state.project.id,
+  unassignedItems: structuredClone(state.project.unassignedItems ?? []),
+  sheets: state.sheets.map(({ id, data }) => ({ id, data: structuredClone(data) })),
+})
+const deferred = () => {
+  let resolve
+  const promise = new Promise((done) => { resolve = done })
+  return { promise, resolve }
+}
 
 test('saves sheet assignment, project item removal, and image ownership in one transaction', async () => {
   await database.delete()
@@ -30,6 +42,150 @@ test('saves sheet assignment, project item removal, and image ownership in one t
     assert.equal((await database.attachments.get(attachment.id)).sheetId, destination.id)
     assert.equal((await database.attachmentBlobs.get(attachment.id)).sheetId, destination.id)
   } finally {
+    database.close()
+    await database.delete()
+  }
+})
+
+test('moves only matching images when unassigned items share a source BOQ code', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const source = createSheetRecord('project', 'Source', 0)
+    const destination = createSheetRecord('project', 'Destination', 1)
+    const rowA = { ...createBlankRow(), id: 'resource-a', boqCode: 'CW-1' }
+    const rowB = { ...createBlankRow(), id: 'resource-b', boqCode: 'CW-1' }
+    const itemA = { id: 'unassigned-a', boqCode: 'CW-1', description: '', remark: '', rows: [rowA], attachmentSheetId: source.id, attachmentCode: 'CW-1' }
+    const itemB = { id: 'unassigned-b', boqCode: 'CW-1', description: '', remark: '', rows: [rowB], attachmentSheetId: source.id, attachmentCode: 'CW-1' }
+    const project = { ...createProjectRecord('Project', source.id), id: 'project', unassignedItems: [itemB] }
+    await database.projects.put({ ...project, unassignedItems: [itemA, itemB] })
+    await database.sheets.bulkAdd([source, destination])
+    for (const [id, row] of [['image-a', rowA], ['image-b', rowB]]) {
+      await database.attachments.put({ id, projectId: project.id, sheetId: source.id, boqCode: 'CW-1', itemRowIds: [row.id], position: id === 'image-a' ? 0 : 1, mimeType: 'image/png', width: 1, height: 1, createdAt: new Date().toISOString() })
+      await database.attachmentBlobs.put({ id, projectId: project.id, sheetId: source.id, blob: new Blob([id], { type: 'image/png' }) })
+    }
+    const assignedDestination = { ...destination, data: { ...destination.data, rows: [rowA] } }
+    await saveReportTableChanges({
+      project,
+      sheets: [source, assignedDestination],
+      attachmentMoves: [{ fromSheetId: source.id, fromCode: 'CW-1', toSheetId: destination.id, toCode: 'CW-1', rowIds: [rowA.id] }],
+    })
+    assert.equal((await database.attachments.get('image-a')).sheetId, destination.id)
+    assert.equal((await database.attachments.get('image-b')).sheetId, source.id)
+    assert.equal((await database.attachmentBlobs.get('image-a')).sheetId, destination.id)
+    assert.equal((await database.attachmentBlobs.get('image-b')).sheetId, source.id)
+  } finally {
+    database.close()
+    await database.delete()
+  }
+})
+
+test('assigns an image-free item when a same-code sibling owns the source images', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const source = createSheetRecord('project', 'Source', 0)
+    const destination = createSheetRecord('project', 'Destination', 1)
+    const rowA = { ...createBlankRow(), id: 'resource-a', boqCode: 'CW-1' }
+    const rowB = { ...createBlankRow(), id: 'resource-b', boqCode: 'CW-1' }
+    const itemA = { id: 'unassigned-a', boqCode: 'CW-1', description: '', remark: '', rows: [rowA], attachmentSheetId: source.id, attachmentCode: 'CW-1' }
+    const itemB = { id: 'unassigned-b', boqCode: 'CW-1', description: '', remark: '', rows: [rowB], attachmentSheetId: source.id, attachmentCode: 'CW-1' }
+    const project = { ...createProjectRecord('Project', source.id), id: 'project', unassignedItems: [itemB] }
+    const attachment = { id: 'sibling-image', projectId: project.id, sheetId: source.id, boqCode: 'CW-1', itemRowIds: [rowB.id], position: 0, mimeType: 'image/png', width: 1, height: 1, createdAt: new Date().toISOString() }
+    const blob = new Blob(['sibling'], { type: 'image/png' })
+    await database.projects.put({ ...project, unassignedItems: [itemA, itemB] })
+    await database.sheets.bulkAdd([source, destination])
+    await database.attachments.put(attachment)
+    await database.attachmentBlobs.put({ id: attachment.id, projectId: project.id, sheetId: source.id, blob })
+
+    await saveReportTableChanges({
+      project,
+      sheets: [source, { ...destination, data: { ...destination.data, rows: [rowA] } }],
+      attachmentMoves: [{ fromSheetId: source.id, fromCode: 'CW-1', toSheetId: destination.id, toCode: 'CW-1', rowIds: [rowA.id] }],
+    })
+
+    assert.deepEqual((await database.projects.get(project.id)).unassignedItems, [itemB])
+    assert.deepEqual((await database.sheets.get(destination.id)).data.rows.map((row) => row.id), [rowA.id])
+    assert.equal((await database.attachments.get(attachment.id)).sheetId, source.id)
+    assert.deepEqual((await database.attachments.get(attachment.id)).itemRowIds, [rowB.id])
+    assert.equal((await database.attachmentBlobs.get(attachment.id)).sheetId, source.id)
+    assert.equal(await (await database.attachmentBlobs.get(attachment.id)).blob.text(), 'sibling')
+  } finally {
+    database.close()
+    await database.delete()
+  }
+})
+
+test('rejects an attachment shared by selected and unselected same-code items atomically', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const source = createSheetRecord('project', 'Source', 0)
+    const destination = createSheetRecord('project', 'Destination', 1)
+    const rowA = { ...createBlankRow(), id: 'resource-a', boqCode: 'CW-1' }
+    const rowB = { ...createBlankRow(), id: 'resource-b', boqCode: 'CW-1' }
+    const itemA = { id: 'unassigned-a', boqCode: 'CW-1', description: '', remark: '', rows: [rowA], attachmentSheetId: source.id, attachmentCode: 'CW-1' }
+    const itemB = { id: 'unassigned-b', boqCode: 'CW-1', description: '', remark: '', rows: [rowB], attachmentSheetId: source.id, attachmentCode: 'CW-1' }
+    const project = { ...createProjectRecord('Project', source.id), id: 'project', unassignedItems: [itemA, itemB] }
+    const attachment = { id: 'shared-image', projectId: project.id, sheetId: source.id, boqCode: 'CW-1', itemRowIds: [rowA.id, rowB.id], position: 0, mimeType: 'image/png', width: 1, height: 1, createdAt: new Date().toISOString() }
+    const blob = new Blob(['shared'], { type: 'image/png' })
+    await database.projects.put(project)
+    await database.sheets.bulkAdd([source, destination])
+    await database.attachments.put(attachment)
+    await database.attachmentBlobs.put({ id: attachment.id, projectId: project.id, sheetId: source.id, blob })
+
+    await assert.rejects(saveReportTableChanges({
+      project: { ...project, unassignedItems: [itemB] },
+      sheets: [source, { ...destination, data: { ...destination.data, rows: [rowA] } }],
+      attachmentMoves: [{ fromSheetId: source.id, fromCode: 'CW-1', toSheetId: destination.id, toCode: 'CW-1', rowIds: [rowA.id] }],
+    }), /shared across resource rows/)
+
+    assert.deepEqual((await database.projects.get(project.id)).unassignedItems, [itemA, itemB])
+    assert.deepEqual((await database.sheets.get(source.id)).data.rows, [])
+    assert.deepEqual((await database.sheets.get(destination.id)).data.rows, [])
+    assert.deepEqual(await database.attachments.get(attachment.id), attachment)
+    const storedBlob = await database.attachmentBlobs.get(attachment.id)
+    assert.equal(storedBlob.sheetId, source.id)
+    assert.equal(await storedBlob.blob.text(), 'shared')
+  } finally {
+    database.close()
+    await database.delete()
+  }
+})
+
+test('Report assignment keeps image ownership consistent through undo and redo', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const source = createSheetRecord('project', 'Source', 0)
+    const destination = createSheetRecord('project', 'Destination', 1)
+    const row = { ...createBlankRow(), id: 'assignment-row', boqCode: 'CW-1', resource: 'Concrete' }
+    const item = { id: 'assignment-item', boqCode: 'CW-1', description: 'Work', remark: '', rows: [row], attachmentSheetId: source.id, attachmentCode: 'CW-1' }
+    const project = { ...createProjectRecord('Project', source.id), id: 'project', unassignedItems: [item] }
+    const attachment = { id: 'assignment-image', projectId: project.id, sheetId: source.id, boqCode: 'CW-1', itemRowIds: [row.id], position: 0, mimeType: 'image/png', width: 1, height: 1, createdAt: new Date().toISOString() }
+    await database.projects.put(project)
+    await database.sheets.bulkAdd([source, destination])
+    await database.attachments.put(attachment)
+    await database.attachmentBlobs.put({ id: attachment.id, projectId: project.id, sheetId: source.id, blob: new Blob(['image'], { type: 'image/png' }) })
+    await useWorkspaceStore.getState().load(project.id)
+
+    const current = useWorkspaceStore.getState()
+    const plan = planUnassignedReportAssignment({ project: current.project, sheets: current.sheets, unassignedItems: current.project.unassignedItems, selectedItemIds: [item.id], destinationSheetId: destination.id })
+    await useWorkspaceStore.getState().applyReportTableChanges({
+      project: { ...current.project, unassignedItems: plan.unassignedItems },
+      sheets: plan.sheets.filter((sheet) => sheet.id === destination.id),
+      expectedBase: reportBase(current),
+      attachmentMoves: plan.attachmentMoves,
+    })
+    assert.equal((await database.attachments.get(attachment.id)).sheetId, destination.id)
+    assert.equal(await useWorkspaceStore.getState().undoReportTableChange(), true)
+    assert.equal((await database.attachments.get(attachment.id)).sheetId, source.id)
+    assert.equal((await database.projects.get(project.id)).unassignedItems[0].id, item.id)
+    assert.equal(await useWorkspaceStore.getState().redoReportTableChange(), true)
+    assert.equal((await database.attachments.get(attachment.id)).sheetId, destination.id)
+    assert.deepEqual((await database.projects.get(project.id)).unassignedItems, [])
+  } finally {
+    useWorkspaceStore.getState().clear()
     database.close()
     await database.delete()
   }
@@ -62,9 +218,11 @@ test('Report-level undo and redo restore project items and worksheet rows togeth
     await database.projects.put(project)
     await database.sheets.put(sheet)
     await useWorkspaceStore.getState().load(project.id)
+    const expectedBase = reportBase(useWorkspaceStore.getState())
+    const currentSheet = useWorkspaceStore.getState().sheets[0]
     const row = { ...createBlankRow(), boqCode: 'CW-1', rate: 5, boqQty: 2 }
     const item = { id: 'report-item', boqCode: 'CW-1', description: 'Work', remark: '', rows: [row], attachmentSheetId: null, attachmentCode: '' }
-    await useWorkspaceStore.getState().applyReportTableChanges({ project: { ...project, unassignedItems: [item] }, sheets: [{ ...sheet, data: { ...sheet.data, rows: [row] } }] })
+    await useWorkspaceStore.getState().applyReportTableChanges({ project: { ...project, unassignedItems: [item] }, sheets: [{ ...currentSheet, data: { ...currentSheet.data, rows: [row] } }], expectedBase })
     assert.equal(useWorkspaceStore.getState().reportUndoCount, 1)
     assert.equal((await database.projects.get(project.id)).unassignedItems.length, 1)
     assert.equal(await useWorkspaceStore.getState().undoReportTableChange(), true)
@@ -74,6 +232,176 @@ test('Report-level undo and redo restore project items and worksheet rows togeth
     assert.equal((await database.projects.get(project.id)).unassignedItems.length, 1)
     assert.equal((await database.sheets.get(sheet.id)).data.rows.length, 1)
   } finally {
+    useWorkspaceStore.getState().clear()
+    database.close()
+    await database.delete()
+  }
+})
+
+test('an in-flight Report save refuses worksheet edits and navigation', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const sheet = createSheetRecord('project', 'Sheet', 0)
+    const project = { ...createProjectRecord('Project', sheet.id), id: 'project', unassignedItems: [] }
+    await database.projects.put(project)
+    await database.sheets.put(sheet)
+    await useWorkspaceStore.getState().load(project.id)
+
+    const expectedBase = reportBase(useWorkspaceStore.getState())
+    const nextSheet = structuredClone(useWorkspaceStore.getState().sheets[0])
+    nextSheet.data.rows = [{ ...createBlankRow(), boqCode: 'CW-1', resource: 'Report edit' }]
+    const save = useWorkspaceStore.getState().applyReportTableChanges({ project, sheets: [nextSheet], expectedBase })
+    assert.throws(() => useWorkspaceStore.getState().mutateSheet(sheet.id, (draft) => { draft.rows = [] }), /Report edit is being saved/)
+    await assert.rejects(useWorkspaceStore.getState().guardNavigation(), /Report edit is being saved/)
+    await assert.rejects(useWorkspaceStore.getState().applyReportTableChanges({ project, sheets: [nextSheet], expectedBase }), /Report edit is being saved/)
+    await save
+    assert.equal((await database.sheets.get(sheet.id)).data.rows[0].resource, 'Report edit')
+  } finally {
+    useWorkspaceStore.getState().clear()
+    database.close()
+    await database.delete()
+  }
+})
+
+test('Report worksheet replacement accepts intentional edits based on the current snapshot', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const sheet = createSheetRecord('project', 'Sheet', 0)
+    const project = { ...createProjectRecord('Project', sheet.id), id: 'project', unassignedItems: [] }
+    await database.projects.put(project)
+    await database.sheets.put(sheet)
+    await useWorkspaceStore.getState().load(project.id)
+
+    const expectedBase = reportBase(useWorkspaceStore.getState())
+    const edited = structuredClone(useWorkspaceStore.getState().sheets[0])
+    edited.data.rows = [{ ...createBlankRow(), boqCode: 'CW-1', resource: 'Report edit' }]
+    await useWorkspaceStore.getState().applyReportTableChanges({ project, sheets: [edited], expectedBase })
+    assert.equal(useWorkspaceStore.getState().sheets[0].data.rows[0].resource, 'Report edit')
+    assert.equal((await database.sheets.get(sheet.id)).data.rows[0].resource, 'Report edit')
+  } finally {
+    useWorkspaceStore.getState().clear()
+    database.close()
+    await database.delete()
+  }
+})
+
+test('stale Report base is rejected after a newer worksheet edit', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const sheet = createSheetRecord('project', 'Sheet', 0)
+    const project = { ...createProjectRecord('Project', sheet.id), id: 'project', unassignedItems: [] }
+    await database.projects.put(project)
+    await database.sheets.put(sheet)
+    await useWorkspaceStore.getState().load(project.id)
+
+    const expectedBase = reportBase(useWorkspaceStore.getState())
+    const staleReplacement = structuredClone(useWorkspaceStore.getState().sheets[0])
+    staleReplacement.data.rows = [{ ...createBlankRow(), boqCode: 'CW-1', resource: 'Stale Report edit' }]
+    useWorkspaceStore.getState().mutateSheet(sheet.id, (draft) => {
+      draft.rows = [{ ...createBlankRow(), boqCode: 'CW-1', resource: 'Newer worksheet edit' }]
+    })
+    await assert.rejects(
+      useWorkspaceStore.getState().applyReportTableChanges({ project, sheets: [staleReplacement], expectedBase }),
+      /Report data changed/,
+    )
+    await useWorkspaceStore.getState().flushProject(project.id)
+    assert.equal(useWorkspaceStore.getState().sheets[0].data.rows[0].resource, 'Newer worksheet edit')
+    assert.equal((await database.sheets.get(sheet.id)).data.rows[0].resource, 'Newer worksheet edit')
+
+    const staleProjectBase = reportBase(useWorkspaceStore.getState())
+    const currentState = useWorkspaceStore.getState()
+    const nextProject = { ...currentState.project, unassignedItems: [{ id: 'new-item', boqCode: 'CW-2', description: '', remark: '', rows: [] }] }
+    useWorkspaceStore.getState().syncProject(nextProject)
+    await assert.rejects(
+      useWorkspaceStore.getState().applyReportTableChanges({ project: nextProject, sheets: currentState.sheets, expectedBase: staleProjectBase }),
+      /Report data changed/,
+    )
+    await assert.rejects(
+      useWorkspaceStore.getState().applyReportTableChanges({ project: nextProject, sheets: currentState.sheets }),
+      /Report data changed/,
+    )
+  } finally {
+    useWorkspaceStore.getState().clear()
+    database.close()
+    await database.delete()
+  }
+})
+
+test('navigation rechecks Report-write state after an asynchronous navigation guard', async () => {
+  await database.delete()
+  await database.open()
+  let restoreFlush = () => {}
+  let unregister = () => {}
+  try {
+    const sheet = createSheetRecord('project', 'Sheet', 0)
+    const project = { ...createProjectRecord('Project', sheet.id), id: 'project', unassignedItems: [] }
+    await database.projects.put(project)
+    await database.sheets.put(sheet)
+    await useWorkspaceStore.getState().load(project.id)
+
+    const navigationGate = deferred()
+    unregister = useWorkspaceStore.getState().registerNavigationGuard(() => navigationGate.promise)
+    const navigation = useWorkspaceStore.getState().guardNavigation()
+    const flushGate = deferred()
+    const originalFlush = useWorkspaceStore.getState().flushProject
+    useWorkspaceStore.setState({ flushProject: () => flushGate.promise })
+    restoreFlush = () => useWorkspaceStore.setState({ flushProject: originalFlush })
+    const expectedBase = reportBase(useWorkspaceStore.getState())
+    const replacement = structuredClone(useWorkspaceStore.getState().sheets[0])
+    replacement.data.rows = [{ ...createBlankRow(), boqCode: 'CW-1', resource: 'Report edit' }]
+    const reportSave = useWorkspaceStore.getState().applyReportTableChanges({ project, sheets: [replacement], expectedBase })
+    navigationGate.resolve(true)
+    await assert.rejects(navigation, /Report edit is being saved/)
+    flushGate.resolve()
+    await reportSave
+  } finally {
+    restoreFlush()
+    unregister()
+    useWorkspaceStore.getState().clear()
+    database.close()
+    await database.delete()
+  }
+})
+
+test('grouped worksheet undo and redo cannot bypass the Report-write guard', async () => {
+  await database.delete()
+  await database.open()
+  let restoreFlush = () => {}
+  try {
+    const sheetA = createSheetRecord('project', 'A', 0)
+    const sheetB = createSheetRecord('project', 'B', 1)
+    for (const sheet of [sheetA, sheetB]) sheet.data.rows = [{ ...createBlankRow(), boqCode: 'CW-1', resource: 'Concrete', unit: 'm3', rate: 2 }]
+    const project = { ...createProjectRecord('Project', sheetA.id), id: 'project', unassignedItems: [] }
+    await database.projects.put(project)
+    await database.sheets.bulkAdd([sheetA, sheetB])
+    await useWorkspaceStore.getState().load(project.id)
+    useWorkspaceStore.getState().setResourceRate(JSON.stringify(['concrete', 'm3']), 3)
+    await useWorkspaceStore.getState().flushProject(project.id)
+
+    const flushGate = deferred()
+    const originalFlush = useWorkspaceStore.getState().flushProject
+    useWorkspaceStore.setState({ flushProject: () => flushGate.promise })
+    restoreFlush = () => useWorkspaceStore.setState({ flushProject: originalFlush })
+    const state = useWorkspaceStore.getState()
+    const expectedBase = reportBase(state)
+    const replacement = state.sheets.map((sheet) => structuredClone(sheet))
+    replacement[0].data.rows[0].remark = 'Report edit'
+    const reportSave = state.applyReportTableChanges({ project: state.project, sheets: replacement, expectedBase })
+    assert.throws(() => useWorkspaceStore.getState().undoSheet(sheetA.id), /Report edit is being saved/)
+    assert.throws(() => useWorkspaceStore.getState().redoSheet(sheetA.id), /Report edit is being saved/)
+    flushGate.resolve()
+    await reportSave
+    restoreFlush()
+    restoreFlush = () => {}
+    useWorkspaceStore.getState().undoSheet(sheetA.id)
+    await useWorkspaceStore.getState().flushProject(project.id)
+    useWorkspaceStore.getState().redoSheet(sheetA.id)
+    await useWorkspaceStore.getState().flushProject(project.id)
+  } finally {
+    restoreFlush()
     useWorkspaceStore.getState().clear()
     database.close()
     await database.delete()

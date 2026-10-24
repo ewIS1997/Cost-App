@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Download, Upload } from 'lucide-react'
 import { Modal } from '../../components/Modal.jsx'
 import { COLUMN_KEYS } from '../../domain/columns.js'
@@ -10,13 +10,22 @@ import { exportCostLoadToExcel, parseCostLoadExcel } from './excelExchange.js'
 import { listSheetAttachments } from '../../database/repositories.js'
 import { loadBoqWorkbookMetadata } from '../../database/boqRepository.js'
 
-export function ExcelExchangeControls({ projectName, sheet, compact = false }) {
+export function ExcelExchangeControls({ projectName, sheet, actionsRef, importStatusId, onStatusChange }) {
   const fileInputRef = useRef(null)
   const [pendingImport, setPendingImport] = useState(null)
   const [importing, setImporting] = useState(false)
-  const [linked, setLinked] = useState(false)
+  const [linkState, setLinkState] = useState(null)
+  const linked = linkState?.sheetId === sheet.id ? linkState.linked : true
   const mutateSheet = useWorkspaceStore((state) => state.mutateSheet)
-  useEffect(() => { let active = true; loadBoqWorkbookMetadata(sheet.projectId).then((metadata) => { if (active) setLinked(Boolean(metadata)) }).catch(() => { if (active) setLinked(false) }); return () => { active = false } }, [sheet.projectId])
+  const openImport = useCallback(() => {
+    fileInputRef.current?.click()
+  }, [])
+  useEffect(() => { let active = true; loadBoqWorkbookMetadata(sheet.projectId, sheet.id).then((metadata) => { if (active) setLinkState({ sheetId: sheet.id, linked: Boolean(metadata) }) }).catch(() => { if (active) setLinkState({ sheetId: sheet.id, linked: true }) }); return () => { active = false } }, [sheet.projectId, sheet.id])
+  useEffect(() => { onStatusChange?.({ linked, importing }) }, [linked, importing, onStatusChange])
+  useEffect(() => {
+    if (actionsRef) actionsRef.current = { openImport, linked, importing }
+    return () => { if (actionsRef) actionsRef.current = null }
+  }, [actionsRef, openImport, linked, importing])
 
   const exportExcel = async () => {
     try {
@@ -35,7 +44,7 @@ export function ExcelExchangeControls({ projectName, sheet, compact = false }) {
     if (!file) return
     setImporting(true)
     try {
-      if (await loadBoqWorkbookMetadata(sheet.projectId)) throw new Error('Import Excel replacement is blocked for workbook-backed projects. The saved original BOQ and imported item references must remain intact.')
+      if (await loadBoqWorkbookMetadata(sheet.projectId, sheet.id)) throw new Error('Import Excel replacement is blocked for a worksheet linked to an original BOQ.')
       const parsed = await parseCostLoadExcel(file)
       const latest = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)
       if (!latest) throw new Error('The active worksheet is no longer available.')
@@ -54,7 +63,7 @@ export function ExcelExchangeControls({ projectName, sheet, compact = false }) {
     setImporting(true)
     try {
       await useWorkspaceStore.getState().guardNavigation()
-      if (await loadBoqWorkbookMetadata(sheet.projectId)) throw new Error('This worksheet belongs to a workbook-backed BOQ project. Replacing it with Import Excel is blocked to protect its original workbook references.')
+      if (await loadBoqWorkbookMetadata(sheet.projectId, sheet.id)) throw new Error('This worksheet is linked to an original BOQ. Import Excel replacement is blocked to protect its source references.')
       const latest = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)
       if (!latest) throw new Error('The active worksheet is no longer available.')
       const errors = validateWorksheet({ ...latest.data, rows: pendingImport.parsed.rows })
@@ -71,10 +80,10 @@ export function ExcelExchangeControls({ projectName, sheet, compact = false }) {
   }
 
   return <>
-    <div className="excel-exchange-controls" role="group" aria-label="Excel exchange">
+    <div className="excel-exchange-controls cost-toolbar-group-actions">
       <input ref={fileInputRef} className="visually-hidden" type="file" accept=".xlsx,.xls,.xlsm" aria-label="Choose Excel workbook to import" onChange={selectFile} />
-      <button type="button" className="tool-button" onClick={exportExcel} title="Export the active worksheet to Excel"><Download /><span>{compact ? 'Export Excel' : 'Export to Excel'}</span></button>
-      <button type="button" className="tool-button" onClick={() => fileInputRef.current?.click()} disabled={importing || linked} title={linked ? 'Import Excel replacement is blocked for workbook-backed projects.' : 'Import an Excel workbook into the active worksheet'}><Upload /><span>{linked ? 'Import Excel blocked' : importing ? 'Importing...' : compact ? 'Import Excel' : 'Import from Excel'}</span></button>
+      <button type="button" className="tool-button" onClick={() => void exportExcel()} title="Export a grouped workbook for review; this layout cannot be imported as a worksheet replacement."><Download aria-hidden="true" /><span>Export Excel</span></button>
+      <button type="button" className="tool-button" onClick={openImport} disabled={importing || linked} aria-describedby={linked && importStatusId ? importStatusId : undefined} title={linked ? 'Import Excel replacement is blocked for workbook-backed projects.' : 'Import an Excel workbook into the active worksheet'}><Upload aria-hidden="true" /><span>{importing ? 'Importing…' : 'Import Excel'}</span></button>
     </div>
     {pendingImport && <Modal title="Replace active worksheet?" onClose={() => setPendingImport(null)}>
       <div className="modal-body">

@@ -30,6 +30,7 @@ export function AppLayout({ children }) {
   useEffect(() => {
     const handler=(event)=>{
       const link=event.target.closest?.('a[href]')
+      if(link?.classList.contains('skip-to-content')){event.preventDefault();document.getElementById('main-content')?.focus();return}
       if(!link||link.target||link.hasAttribute('download')||event.defaultPrevented||event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return
       const url=new URL(link.href,window.location.href)
       if(url.origin!==window.location.origin||url.hash===window.location.hash)return
@@ -66,6 +67,7 @@ export function AppLayout({ children }) {
 
   return (
     <div className={`app-shell${dark?' theme-dark':''}${warm?' theme-warm':''}${neon?' theme-neon':''} font-${preferences?.fontSize??'default'} density-${preferences?.density??'comfortable'}`} style={{'--app-font-scale':preferences?.fontSize==='small' ? 0.92 : preferences?.fontSize==='large' ? 1.08 : 1}}>
+      <a className="skip-to-content" href="#main-content">Skip to main content</a>
       <header className="app-topbar">
         <a className="brand" href="#/projects" aria-label="BOQ Cost Load home">
           <span className="brand-mark">B</span>
@@ -87,9 +89,9 @@ export function AppLayout({ children }) {
           {location.pathname.endsWith('/original-boq') && <NavLink to={projectRoutePath(project, 'original-boq')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Original BOQ</NavLink>}
         </nav>}
         <span className="topbar-label">{project ? project.name : 'PROJECT WORKSPACE'}</span>
-        <span className="connection-state"><i /> {project ? saveStatus : 'Local workspace'}{project&&saveStatus==='Save failed'&&<button type="button" onClick={()=>retryFailedSaves().catch((error)=>notify(`Retry failed: ${error.message}`,'error'))}>Retry</button>}</span>
+        <span className={`connection-state${saveStatus === 'Save failed' ? ' is-error' : ''}`} role="status" aria-live="polite"><i /> {project ? saveStatus : 'Local workspace'}{project&&saveStatus==='Save failed'&&<button type="button" onClick={()=>retryFailedSaves().catch((error)=>notify(`Retry failed: ${error.message}`,'error'))}>Retry</button>}</span>
       </header>
-      <main className="main-area">
+      <main className="main-area" id="main-content" tabIndex={-1}>
         <section className="page-content">{children}</section>
         {settings && !settings.storageNoticeDismissed && <aside className="storage-notice" role="status"><span>Projects are stored in this browser, not in this HTML file. Keep JSON backups for important estimates.</span><button type="button" onClick={dismissStorageNotice}>Dismiss</button></aside>}
       </main>
