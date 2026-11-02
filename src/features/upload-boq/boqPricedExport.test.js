@@ -101,6 +101,58 @@ test('partial download writes both mapped prices for priced items while preservi
   assert.equal(downloaded.getWorksheet('BOQ').getCell('F3').value, 40)
 })
 
+test('unpriced items export their Report remarks without changing original prices', async () => {
+  const { blob } = await fixture()
+  const partialPricing = {
+    ...pricing,
+    items: [pricing.items[0], { ...pricing.items[1], status: 'unpriced', sellingUnitPrice: null, sellingTotalAmount: null, remark: 'Report-only note' }],
+  }
+  const result = await buildBoqPricedWorkbook(blob, metadata, partialPricing)
+  assert.equal(result.exportPlan.readyCount, 1)
+  assert.equal(result.exportPlan.remarkCount, 2)
+  assert.equal(result.exportPlan.remarkOnlyCount, 1)
+  const output = new ExcelJS.Workbook()
+  await output.xlsx.load(result.buffer)
+  const sheet = output.getWorksheet('BOQ')
+  assert.equal(sheet.getCell('E3').value, 20)
+  assert.equal(sheet.getCell('F3').value, 40)
+  assert.equal(sheet.getCell('G3').value, 'Report-only note')
+})
+
+test('remarks-only download is allowed when every item is unpriced', async () => {
+  const { blob } = await fixture()
+  const unpriced = { ...pricing, items: pricing.items.map((item) => ({ ...item, status: 'unpriced', sellingUnitPrice: null, sellingTotalAmount: null, remark: `Note ${item.sourceItemId}` })) }
+  const result = await buildBoqPricedWorkbook(blob, metadata, unpriced)
+  assert.equal(result.exportPlan.readyCount, 0)
+  assert.equal(result.exportPlan.targetCount, 2)
+  const output = new ExcelJS.Workbook()
+  await output.xlsx.load(result.buffer)
+  const sheet = output.getWorksheet('BOQ')
+  assert.equal(sheet.getCell('E2').value, 10)
+  assert.equal(sheet.getCell('F2').value, 50)
+  assert.equal(sheet.getCell('G2').value, 'Note one')
+  assert.equal(sheet.getCell('E3').value, 20)
+  assert.equal(sheet.getCell('F3').value, 40)
+  assert.equal(sheet.getCell('G3').value, 'Note two')
+})
+
+test('empty remark on an unpriced item preserves original workbook remark', async () => {
+  const { blob } = await fixture()
+  const unpriced = { ...pricing, items: pricing.items.map((item) => ({ ...item, status: 'unpriced', sellingUnitPrice: null, sellingTotalAmount: null, remark: '' })) }
+  const plan = await inspectBoqPricedExport(blob, metadata, unpriced)
+  assert.equal(plan.targetCount, 0)
+  assert.equal(plan.entries[0].targets.some((target) => target.key === 'remark'), false)
+  await assert.rejects(buildBoqPricedWorkbook(blob, metadata, unpriced), /No safely mapped prices or remarks/)
+})
+
+test('archive compatibility issue on price target preserves safe remark write', () => {
+  const plan = { entries: [{ sourceItemId: 'one', status: 'priced', exportStatus: 'ready', priceReady: true, targets: [{ key: 'rate', address: 'E2' }, { key: 'totalAmount', address: 'F2' }, { key: 'remark', address: 'G2' }], overwriteWarnings: ['E2 contains a value that will be replaced.', 'G2 contains a value that will be replaced.'], exportIssues: [] }], unmapped: [] }
+  const result = applyArchiveTargetIssues(plan, [{ address: 'E2', message: 'Unsupported Rate target.' }])
+  assert.equal(result.remarkOnlyCount, 1)
+  assert.equal(result.targetCount, 1)
+  assert.deepEqual(result.entries[0].targets.map((target) => target.address), ['G2'])
+})
+
 test('priced export blocks a row when either calculated price is missing or non-finite', async () => {
   const { blob } = await fixture()
   for (const invalid of [
@@ -112,7 +164,7 @@ test('priced export blocks a row when either calculated price is missing or non-
       items: [{ ...pricing.items[0], ...invalid }, pricing.items[1]],
     }
     const plan = await inspectBoqPricedExport(blob, metadata, invalidPricing)
-    assert.equal(plan.entries[0].exportStatus, 'conflict')
+    assert.equal(plan.entries[0].exportStatus, 'remark-only')
     assert.match(plan.entries[0].exportIssues[0], /Rate and Amount must both be finite numbers/)
     assert.equal(plan.entries[1].exportStatus, 'ready')
     assert.equal(plan.readyCount, 1)
@@ -133,19 +185,19 @@ test('preview compatibility assessment rejects an unsupported target but retains
 test('archive target conflicts are applied before counts and overwrite warnings are summarized', () => {
   const plan = {
     entries: [
-      { sourceItemId: 'blocked', status: 'priced', exportStatus: 'ready', targets: [{ address: 'E2' }], overwriteWarnings: ['E2 contains a value.'], exportIssues: [] },
+      { sourceItemId: 'blocked', status: 'priced', exportStatus: 'ready', priceReady: true, targets: [{ key: 'rate', address: 'E2' }, { key: 'totalAmount', address: 'F2' }, { key: 'remark', address: 'G2' }], overwriteWarnings: ['E2 contains a value.', 'G2 contains a value.'], exportIssues: [] },
       { sourceItemId: 'safe', status: 'priced', exportStatus: 'ready', targets: [{ address: 'F3' }], overwriteWarnings: ['F3 contains a value.'], exportIssues: [] },
     ],
     unmapped: [],
   }
   const result = applyArchiveTargetIssues(plan, [{ address: 'E2', message: 'Target E2 has unsupported cell markup.' }])
-  assert.equal(result.entries[0].exportStatus, 'conflict')
-  assert.deepEqual(result.entries[0].targets, [])
-  assert.deepEqual(result.entries[0].overwriteWarnings, [])
+  assert.equal(result.entries[0].exportStatus, 'remark-only')
+  assert.deepEqual(result.entries[0].targets.map((target) => target.key), ['remark'])
+  assert.deepEqual(result.entries[0].overwriteWarnings, ['G2 contains a value.'])
   assert.equal(result.entries[1].exportStatus, 'ready')
   assert.equal(result.readyCount, 1)
   assert.equal(result.conflictCount, 1)
-  assert.deepEqual(result.overwrites, ['F3 contains a value.'])
+  assert.deepEqual(result.overwrites, ['G2 contains a value.', 'F3 contains a value.'])
 })
 
 test('preview compatibility assessment allows sorted insertions but reports a missing target row', () => {
@@ -264,8 +316,8 @@ test('unsafe target blocks all writes for an item and source mismatch is a confl
   workbook.getWorksheet('BOQ').getCell('F2').value = { formula: 'C2*10', result: 50 }
   const formulaBlob = new Blob([await workbook.xlsx.writeBuffer()])
   const inspected = await inspectBoqPricedExport(formulaBlob, metadata, pricing)
-  assert.equal(inspected.entries[0].exportStatus, 'conflict')
-  assert.equal(inspected.entries[0].targets.length, 0)
+   assert.equal(inspected.entries[0].exportStatus, 'remark-only')
+  assert.deepEqual(inspected.entries[0].targets.map((target) => target.key), ['remark'])
   assert.equal(inspected.entries[1].exportStatus, 'ready')
   const mismatch = { ...pricing, items: [{ ...pricing.items[0], originalCodeCellText: 'other' }, pricing.items[1]] }
   assert.equal((await inspectBoqPricedExport(blob, metadata, mismatch)).entries[0].exportStatus, 'conflict')
@@ -297,7 +349,7 @@ test('protection blocks export while otherwise unsupported-by-ExcelJS features r
       const blob = new Blob([bytes])
       const before = new Uint8Array(await blob.arrayBuffer())
       const result = await inspectBoqPricedExport(blob, metadata, pricing)
-      assert.equal(result.entries[0].exportStatus, 'conflict')
+      assert.equal(result.entries[0].exportStatus, label.includes('protection') ? 'conflict' : 'remark-only')
       assert.match(result.entries[0].exportIssues[0], expected)
       if (label.includes('protection')) {
         assert.equal(result.readyCount, 0)

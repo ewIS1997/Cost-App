@@ -20,10 +20,9 @@ export function decodeBoqWorkbook(value) {
   return { metadata: structuredClone(value.metadata), blobRecord: { workbookId: value.metadata.workbookId, projectId: value.metadata.projectId, blob: new Blob([bytes], { type: value.metadata.mimeType }) } }
 }
 
-export function validateBoqWorkbookBackup(value, projectId) {
+export function validateBoqWorkbookMetadata(metadata, projectId) {
   const errors = []
-  if (!value || typeof value !== 'object' || !value.metadata || typeof value.data !== 'string') return ['Original BOQ backup record is malformed.']
-  const metadata = value.metadata
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return ['Original BOQ metadata is malformed.']
   if (metadata.projectId !== projectId || typeof metadata.workbookId !== 'string' || !metadata.workbookId) errors.push('Original BOQ backup ownership is invalid.')
   if (typeof metadata.fileName !== 'string' || !metadata.fileName.toLowerCase().endsWith('.xlsx')) errors.push('Original BOQ filename is invalid.')
   if (!Array.isArray(metadata.sheetNames) || !metadata.sheetNames.length || metadata.sheetNames[metadata.selectedSheetIndex] !== metadata.selectedSheetName) errors.push('Original BOQ worksheet selection is invalid.')
@@ -50,6 +49,12 @@ export function validateBoqWorkbookBackup(value, projectId) {
       ids.add(reference.sourceItemId); locations.add(location)
     }
   }
+  return errors
+}
+
+export function validateBoqWorkbookBackup(value, projectId) {
+  if (!value || typeof value !== 'object' || !value.metadata || typeof value.data !== 'string') return ['Original BOQ backup record is malformed.']
+  const errors = validateBoqWorkbookMetadata(value.metadata, projectId)
   if (value.data.length > Math.ceil(EXCEL_IMPORT_LIMIT * 4 / 3) + 8 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.data)) errors.push('Original BOQ workbook data is invalid or too large.')
   return errors
 }

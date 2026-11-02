@@ -7,16 +7,21 @@ import { COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN, DEFAULT_FILTER } from '../domain/co
 import { parseNumericEdit } from '../domain/numericExpressions.js'
 import { summarizeProjectResources } from '../domain/projectResources.js'
 import { buildScenarioDecisionRecord, buildScenarioPlanningTotals, buildResourceScenarioPreview, RESOURCE_SCENARIO_LIMIT, snapshotScenarioConfirmation, validateScenarioName, validateScenarioQuote } from '../domain/resourceScenarios.js'
-import { loadResourceScenarios, loadScenarioDecisions, saveResourceScenarios, saveScenarioDecisions } from '../domain/resourceScenarioStorage.js'
+import { enqueueResourceScenarioDocument, establishResourceScenarioBaseline, flushResourceScenarioDocument, loadResourceScenarioDocument, readResourceScenarioRevision } from '../database/resourceScenarioRepository.js'
 import { createId } from '../domain/normalization.js'
 import { Modal } from '../components/Modal.jsx'
 import { ScenarioComparison } from '../features/resource-scenarios/ScenarioComparison.jsx'
 import { ScenarioDecisionHistory } from '../features/resource-scenarios/ScenarioDecisionHistory.jsx'
-import { projectVisibleRowIds } from '../domain/projection.js'
+import { getProjectionValue, projectVisibleRowIds } from '../domain/projection.js'
 import { FilterMenu } from '../features/filtering/FilterMenu.jsx'
+import { resolveVisibleRows, sortVisibleRowIds } from '../features/filtering/visibleRowSnapshot.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
 import { projectRoutePath } from '../domain/projectRoutes.js'
 import { notify, useUiStore } from '../stores/uiStore.js'
+import { createScenarioSaveGeneration, isScenarioDocumentUnchanged } from '../domain/resourceScenarioEditor.js'
+import { resourceRateStatusLabel } from '../features/filtering/resourceStatus.js'
+
+const EMPTY_UNASSIGNED_ITEMS = []
 
 const resourceColumns = [
   { key: 'resource', label: 'Resource', index: COLUMN_DEFINITIONS.findIndex((column) => column.key === 'resource') },
@@ -29,6 +34,7 @@ const resourceColumns = [
 ]
 const defaultResourceWidths = [300, 95, 155, 140, 165, 105, 170]
 const resourceWidthStorageKey = (projectId) => `project-resources-columns-v1:${projectId}`
+const scenarioDocumentPayload = ({ projectId, scenarios, decisions }) => ({ projectId, scenarios, decisions })
 
 export function ResourcesPage() {
   const project = useWorkspaceStore((state) => state.project)
@@ -40,6 +46,7 @@ export function ResourcesPage() {
   const [errors, setErrors] = useState({})
   const [filters, setFilters] = useState({})
   const [sort, setSort] = useState({ col: resourceColumns[0].index, direction: 'asc' })
+  const [resourceSnapshot, setResourceSnapshot] = useState(null)
   const [openFilter, setOpenFilter] = useState(null)
   const [editingKey, setEditingKey] = useState(null)
   const [columnWidths, setColumnWidths] = useState(defaultResourceWidths)
@@ -63,8 +70,14 @@ export function ResourcesPage() {
   const [applyError, setApplyError] = useState('')
   const resizeRef = useRef(null)
   const filterButtonRefs = useRef({})
-  const resources = useMemo(() => summarizeProjectResources(sheets), [sheets])
-  const livePreview = useMemo(() => buildResourceScenarioPreview(sheets), [sheets])
+  const scenarioRevisionRef = useRef(null)
+  const scheduledScenarioDocumentRef = useRef(null)
+  const scenarioSaveGenerationRef = useRef(null)
+  if (!scenarioSaveGenerationRef.current) scenarioSaveGenerationRef.current = createScenarioSaveGeneration()
+  const [scenarioLoadError, setScenarioLoadError] = useState('')
+  const unassignedItems = project?.unassignedItems ?? EMPTY_UNASSIGNED_ITEMS
+  const resources = useMemo(() => summarizeProjectResources(sheets, unassignedItems), [sheets, unassignedItems])
+  const livePreview = useMemo(() => buildResourceScenarioPreview(sheets, {}, unassignedItems), [sheets, unassignedItems])
   // Adapter rows are ephemeral: they map resource aggregates to worksheet filter keys.
   const resourceFilterRows = useMemo(() => resources.map((resource) => ({
     ...resource,
@@ -74,47 +87,83 @@ export function ResourcesPage() {
     rate: resource.rateStatus === 'consistent' ? resource.rate : null,
     resourceTotalCost: resource.totalCost,
     costPercentage: resource.costPercentage,
-    remark: resource.rateStatus === 'multiple' ? 'Multiple rates' : resource.incompleteQuantityLines ? 'Incomplete quantity' : resource.rateStatus === 'incomplete' || resource.rateStatus === 'missing' ? 'Missing rate' : 'Ready',
+    remark: resourceRateStatusLabel(resource.rateStatus),
   })), [resources])
-  const visibleResourceIds = useMemo(() => projectVisibleRowIds(resourceFilterRows, filters, sort), [resourceFilterRows, filters, sort])
+  const filteredResourceIds = resourceSnapshot?.projectId === project?.id ? resourceSnapshot.ids : null
+  const visibleResourceIds = useMemo(() => filteredResourceIds === null
+    ? projectVisibleRowIds(resourceFilterRows, filters, sort)
+    : filteredResourceIds.filter((id) => resourceFilterRows.some((row) => row.id === id)), [resourceFilterRows, filters, sort, filteredResourceIds])
   const resourceByKey = useMemo(() => new Map(resources.map((resource) => [resource.key, resource])), [resources])
-  const filteredResources = visibleResourceIds.map((id) => resourceByKey.get(id)).filter(Boolean)
+  const filteredResources = resolveVisibleRows(resources.map((resource) => ({ ...resource, id: resource.key })), visibleResourceIds)
   const selectedScenario = scenarios.find((scenario) => scenario.id === selectedScenarioId) ?? null
-  const scenarioPreview = useMemo(() => buildResourceScenarioPreview(sheets, selectedScenario?.rates ?? {}), [sheets, selectedScenario])
+  const scenarioPreview = useMemo(() => buildResourceScenarioPreview(sheets, selectedScenario?.rates ?? {}, unassignedItems), [sheets, selectedScenario, unassignedItems])
   const scenarioPlanning = useMemo(() => selectedScenario ? buildScenarioPlanningTotals(scenarioPreview, selectedScenario.escalationPercent ?? 0, selectedScenario.contingencyPercent ?? 0) : null, [scenarioPreview, selectedScenario])
   const comparisonPreviews = useMemo(() => {
     const includedIds = new Set([...compareScenarioIds, selectedScenarioId].filter(Boolean))
     return [
       { live: livePreview },
       ...scenarios.filter((scenario) => includedIds.has(scenario.id)).map((scenario) => {
-        const preview = buildResourceScenarioPreview(sheets, scenario.rates)
+        const preview = buildResourceScenarioPreview(sheets, scenario.rates, unassignedItems)
         return { scenario, preview, planning: buildScenarioPlanningTotals(preview, scenario.escalationPercent ?? 0, scenario.contingencyPercent ?? 0) }
       }),
     ]
-  }, [compareScenarioIds, livePreview, scenarios, selectedScenarioId, sheets])
+  }, [compareScenarioIds, livePreview, scenarios, selectedScenarioId, sheets, unassignedItems])
 
   useEffect(() => {
     if (!project?.id) return
-    const loaded = loadResourceScenarios(project.id)
-    setScenarios(loaded.scenarios)
-    setSelectedScenarioId(loaded.scenarios[0]?.id ?? null)
-    setCompareScenarioIds(loaded.scenarios.slice(0, 3).map((scenario) => scenario.id))
-    setScenarioStorageSaved(loaded.saved)
-    setScenarioStorageCanSave(loaded.canSave)
-    setScenarioStorageUnavailable(Boolean(loaded.unavailable))
-    setScenarioNotice(loaded.invalid ? 'Saved scenarios were invalid or from an unsupported version, so they were not loaded.' : '')
-    const decisions = loadScenarioDecisions(project.id)
-    setScenarioDecisionRecords(decisions.records)
-    setDecisionStorageSaved(decisions.saved)
-    setDecisionStorageCanSave(!decisions.invalid)
-    setDecisionStorageUnavailable(Boolean(decisions.unavailable))
-    setScenariosProjectId(project.id)
+    let active = true
+    setScenariosProjectId(null)
+    setScenarioLoadError('')
+    void loadResourceScenarioDocument(project.id).then((document) => {
+      if (!active) return
+      scenarioRevisionRef.current = document.revision ?? 0
+      establishResourceScenarioBaseline(project.id, scenarioRevisionRef.current)
+      scheduledScenarioDocumentRef.current = scenarioDocumentPayload(document)
+      setScenarios(document.scenarios)
+      setScenarioDecisionRecords(document.decisions)
+      setSelectedScenarioId(document.scenarios[0]?.id ?? null)
+      setCompareScenarioIds(document.scenarios.slice(0, 3).map((scenario) => scenario.id))
+      setScenarioStorageSaved(true); setDecisionStorageSaved(true)
+      setScenarioStorageCanSave(true); setDecisionStorageCanSave(true)
+      setScenarioStorageUnavailable(false); setDecisionStorageUnavailable(false)
+      setScenariosProjectId(project.id)
+    }).catch((error) => {
+      if (!active) return
+      setScenarioLoadError(error.message)
+      setScenarioStorageSaved(false); setDecisionStorageSaved(false)
+      setScenarioStorageCanSave(false); setDecisionStorageCanSave(false)
+      setScenarioStorageUnavailable(false); setDecisionStorageUnavailable(false)
+    })
+    return () => { active = false }
   }, [project?.id])
 
   useEffect(() => {
-    if (!project?.id || scenariosProjectId !== project.id || !scenarioStorageCanSave) return
-    setScenarioStorageSaved(saveResourceScenarios(project.id, scenarios))
-  }, [project?.id, scenarioStorageCanSave, scenariosProjectId, scenarios])
+    if (!project?.id || scenariosProjectId !== project.id || !scenarioStorageCanSave || !decisionStorageCanSave) return
+    const projectId = project.id
+    const document = { projectId, scenarios, decisions: scenarioDecisionRecords }
+    if (isScenarioDocumentUnchanged(document, scheduledScenarioDocumentRef.current)) return
+    scheduledScenarioDocumentRef.current = scenarioDocumentPayload(document)
+    const generation = scenarioSaveGenerationRef.current.begin()
+    setScenarioStorageSaved(false); setDecisionStorageSaved(false)
+    const pending = enqueueResourceScenarioDocument(document, scenarioRevisionRef.current).then(async (saved) => {
+      scenarioRevisionRef.current = saved.revision
+      if (scenarioSaveGenerationRef.current.isLatest(generation) && useWorkspaceStore.getState().project?.id === projectId) {
+        setScenarioStorageSaved(true); setDecisionStorageSaved(true)
+      }
+      return saved
+    }).catch((error) => {
+      if (useWorkspaceStore.getState().project?.id === projectId) {
+        setScenarioStorageSaved(false); setDecisionStorageSaved(false); setScenarioNotice(error.message)
+      }
+      throw error
+    })
+    pending.catch(() => {})
+  }, [project?.id, scenarioStorageCanSave, decisionStorageCanSave, scenariosProjectId, scenarios, scenarioDecisionRecords])
+
+  useEffect(() => useWorkspaceStore.getState().registerNavigationGuard(async () => {
+    if (!project?.id) return true
+    try { await flushResourceScenarioDocument(project.id); return true } catch { return false }
+  }), [project?.id])
 
   useEffect(() => {
     if (!project?.id) return
@@ -190,7 +239,7 @@ export function ResourcesPage() {
       : resource.rateStatus === 'incomplete' ? `${resource.blankRateLines} line${resource.blankRateLines === 1 ? '' : 's'} missing a rate`
         : 'Shared rate'
 
-  const updateRate = (resource) => {
+  const updateRate = async (resource) => {
     const text = rateText(resource)
     if (!String(text).trim()) {
       setErrors((current) => ({ ...current, [resource.key]: 'Enter a rate, or clear rates explicitly.' }))
@@ -202,10 +251,11 @@ export function ResourcesPage() {
       return
     }
     try {
-      const currentResource = summarizeProjectResources(useWorkspaceStore.getState().sheets).find((item) => item.key === resource.key)
+      const currentState = useWorkspaceStore.getState()
+      const currentResource = summarizeProjectResources(currentState.sheets, currentState.project?.unassignedItems ?? []).find((item) => item.key === resource.key)
       const rowCount = currentResource?.lineCount ?? 0
       const sheetCount = new Set((currentResource?.references ?? []).map((reference) => reference.sheetId)).size
-      setResourceRate(resource.key, parsed.value, parsed.expression)
+      await setResourceRate(resource.key, parsed.value, parsed.expression)
       setDrafts((current) => { const next = { ...current }; delete next[resource.key]; return next })
       setErrors((current) => { const next = { ...current }; delete next[resource.key]; return next })
       setEditingKey(null)
@@ -213,12 +263,13 @@ export function ResourcesPage() {
     } catch (error) { setErrors((current) => ({ ...current, [resource.key]: error.message })) }
   }
 
-  const clearRate = (resource) => {
+  const clearRate = async (resource) => {
     try {
-      const currentResource = summarizeProjectResources(useWorkspaceStore.getState().sheets).find((item) => item.key === resource.key)
+      const currentState = useWorkspaceStore.getState()
+      const currentResource = summarizeProjectResources(currentState.sheets, currentState.project?.unassignedItems ?? []).find((item) => item.key === resource.key)
       const rowCount = currentResource?.lineCount ?? 0
       const sheetCount = new Set((currentResource?.references ?? []).map((reference) => reference.sheetId)).size
-      setResourceRate(resource.key, null)
+      await setResourceRate(resource.key, null)
       setDrafts((current) => { const next = { ...current }; delete next[resource.key]; return next })
       setErrors((current) => { const next = { ...current }; delete next[resource.key]; return next })
       setEditingKey(null)
@@ -228,17 +279,47 @@ export function ResourcesPage() {
 
   const resetInvalidScenarioStorage = () => {
     if (!window.confirm('Discard the unreadable local scenario draft and start with an empty scenario list?')) return
-    setScenarios([])
-    setScenarioStorageCanSave(true)
-    setScenarioNotice('Started a fresh local scenario list.')
+    void readResourceScenarioRevision(project.id).then((revision) => {
+      scenarioRevisionRef.current = revision
+      establishResourceScenarioBaseline(project.id, revision)
+      return enqueueResourceScenarioDocument({ projectId: project.id, scenarios: [], decisions: [] }, revision)
+    }).then((saved) => {
+      scenarioRevisionRef.current = saved.revision
+      scheduledScenarioDocumentRef.current = scenarioDocumentPayload(saved)
+      setScenarios([]); setScenarioDecisionRecords([])
+      setScenarioStorageCanSave(true); setDecisionStorageCanSave(true)
+      setScenarioLoadError(''); setScenariosProjectId(project.id); setScenarioNotice('Started a fresh project scenario list.')
+    }).catch((error) => setScenarioNotice(error.message))
   }
   const resetInvalidDecisionHistory = () => {
     if (!window.confirm('Discard the unreadable local decision history and start a new history?')) return
+    const document = { projectId: project.id, scenarios, decisions: [] }
+    scheduledScenarioDocumentRef.current = scenarioDocumentPayload(document)
+    const generation = scenarioSaveGenerationRef.current.begin()
+    setScenarioStorageSaved(false); setDecisionStorageSaved(false)
     setScenarioDecisionRecords([])
-    const saved = saveScenarioDecisions(project.id, [])
-    setDecisionStorageSaved(saved)
-    setDecisionStorageCanSave(saved)
-    setDecisionStorageUnavailable(false)
+    void enqueueResourceScenarioDocument(document, scenarioRevisionRef.current).then((saved) => {
+      scenarioRevisionRef.current = saved.revision
+      if (scenarioSaveGenerationRef.current.isLatest(generation)) {
+        setScenarioStorageSaved(true); setDecisionStorageSaved(true); setDecisionStorageCanSave(true); setDecisionStorageUnavailable(false)
+      }
+    }).catch((error) => { setScenarioStorageSaved(false); setDecisionStorageSaved(false); setScenarioNotice(error.message) })
+  }
+  const reloadScenarioDocument = async () => {
+    if (!project?.id || !window.confirm('Discard unsaved scenario edits and reload the latest saved scenarios and decisions?')) return
+    try {
+      await flushResourceScenarioDocument(project.id).catch(() => {})
+      const document = await loadResourceScenarioDocument(project.id)
+      scenarioRevisionRef.current = document.revision ?? 0
+      establishResourceScenarioBaseline(project.id, scenarioRevisionRef.current)
+      scheduledScenarioDocumentRef.current = scenarioDocumentPayload(document)
+      setScenarios(document.scenarios); setScenarioDecisionRecords(document.decisions)
+      setSelectedScenarioId(document.scenarios[0]?.id ?? null)
+      setCompareScenarioIds(document.scenarios.slice(0, 3).map((scenario) => scenario.id))
+      setScenarioStorageSaved(true); setDecisionStorageSaved(true)
+      setScenarioStorageCanSave(true); setDecisionStorageCanSave(true)
+      setScenarioLoadError(''); setScenarioNotice('Reloaded the latest saved scenario document.')
+    } catch (error) { setScenarioNotice(error.message) }
   }
 
   const updateScenario = (updater) => setScenarios((current) => current.map((scenario) => scenario.id === selectedScenarioId ? updater(scenario) : scenario))
@@ -299,7 +380,7 @@ export function ResourcesPage() {
     const quoteErrors = quoteChecks.flatMap(({ item, errors }) => Object.entries(errors).map(([field, error]) => `${item.name} ${field}: ${error}`))
     if (quoteErrors.length) { setScenarioNotice(quoteErrors.join(' ')); return }
     if (quoteChecks.some(({ currencyMismatch }) => currencyMismatch)) { setScenarioNotice('Quote currency differs from the project currency. Enter a rate in the project currency before applying.'); return }
-    const affectedRows = changedItems.reduce((sum, item) => sum + item.rowCount, 0)
+      const affectedRows = changedItems.reduce((sum, item) => sum + item.rowCount, 0)
     const worksheets = new Set(changedItems.flatMap((item) => item.sheetIds))
     const confirmation = snapshotScenarioConfirmation({
       projectId: project.id,
@@ -318,7 +399,7 @@ export function ResourcesPage() {
     setApplyError('')
     setApplyDialogOpen(true)
   }
-  const applyScenario = () => {
+  const applyScenario = async () => {
     if (!applyConfirmation) return
     if (!scenarioDecisionReason.trim() || scenarioDecisionReason.trim().length > 500) return
     const currentQuotes = applyConfirmation.changedItems.map((item) => validateScenarioQuote(item.quote, { projectCurrency: preferences?.currencyLabel ?? '' }))
@@ -333,16 +414,13 @@ export function ResourcesPage() {
     }
     try {
       if (useWorkspaceStore.getState().project?.id !== applyConfirmation.projectId) throw new Error('The active project changed. Close this dialog and reopen Apply for the current project.')
-      const result = applyResourceScenario(applyConfirmation.projectId, applyConfirmation.changedItems.map(({ key, rate, expression }) => ({ key, rate, expression })), applyConfirmation.expectedRows)
+      const result = await applyResourceScenario(applyConfirmation.projectId, applyConfirmation.changedItems.map(({ key, rate, expression }) => ({ key, rate, expression })), applyConfirmation.expectedRows)
       const record = buildScenarioDecisionRecord(applyConfirmation, scenarioDecisionReason, expiredQuoteAcknowledged, result, new Date().toISOString(), createId())
       const nextRecords = [record, ...scenarioDecisionRecords].slice(0, 50)
       setScenarioDecisionRecords(nextRecords)
-      const decisionSaved = decisionStorageCanSave && saveScenarioDecisions(applyConfirmation.projectId, nextRecords)
-      setDecisionStorageSaved(decisionSaved)
+      setScenarioDecisionRecords(nextRecords)
       setDecisionStorageUnavailable(false)
-      notify(decisionSaved
-        ? `Scenario applied locally. Decision note saved in this browser (${result.resourceCount} resources, ${result.rowCount} rows).`
-        : `Scenario applied locally. Decision note is available this visit but could not be saved in this browser (${result.resourceCount} resources, ${result.rowCount} rows).`)
+      notify(`Scenario applied locally. Decision note is being saved (${result.resourceCount} resources, ${result.rowCount} rows).`)
       setScenarioNotice('Scenario applied locally. It remains available; save status reflects worksheet persistence.')
       setApplyDialogOpen(false)
       setApplyConfirmation(null)
@@ -355,7 +433,7 @@ export function ResourcesPage() {
   const activeFilterCount = Object.values(filters).filter((filter) => filter && (filter.search || filter.condition || filter.selected !== null)).length
   const confirmationHasExpiredQuote = Boolean(applyConfirmation?.quoteChecks.some(({ expired }) => expired)
     || applyConfirmation?.changedItems.some((item) => validateScenarioQuote(item.quote, { projectCurrency: preferences?.currencyLabel ?? '' }).expired))
-  const clearAllFilters = () => setFilters({})
+  const clearAllFilters = () => { setFilters({}); setResourceSnapshot(null) }
 
   return <div className="page-wrap resources-page">
     <header className="page-heading resources-heading">
@@ -369,6 +447,8 @@ export function ResourcesPage() {
       </div>
       {!scenarioStorageSaved && <p className="resource-error" role="status">Not saved in this browser. The scenario remains available for this visit.</p>}
       {scenarioStorageUnavailable && <p className="resource-warning" role="status">Browser storage is unavailable. Scenarios remain available for this visit but cannot be saved.</p>}
+      {scenarioLoadError && <div className="resource-storage-recovery" role="alert"><span>{scenarioLoadError}</span><button type="button" onClick={resetInvalidScenarioStorage}>Discard unreadable data and start fresh</button></div>}
+      {!scenarioStorageSaved && !scenarioLoadError && <div className="resource-storage-recovery" role="alert"><span>Scenario changes could not be saved. Navigation and backup are blocked until you reload or resolve this conflict.</span><button type="button" onClick={reloadScenarioDocument}>Discard edits and reload saved data</button></div>}
       {!scenarioStorageCanSave && !scenarioStorageUnavailable && <div className="resource-storage-recovery" role="alert"><span>Saved scenario data could not be read and will not be overwritten automatically.</span><button type="button" onClick={resetInvalidScenarioStorage}>Discard unreadable data and start fresh</button></div>}
       {!decisionStorageSaved && <p className="resource-warning" role="status">Decision history is not saved in this browser.</p>}
       {decisionStorageUnavailable && <p className="resource-warning" role="status">Browser storage is unavailable. Decision notes remain available for this visit but cannot be saved.</p>}
@@ -396,7 +476,7 @@ export function ResourcesPage() {
       </> : <p className="resource-scenario-empty">Create or select a scenario to compare alternative resource rates.</p>}
       <ScenarioComparison scenarios={scenarios} selectedIds={compareScenarioIds} previews={comparisonPreviews} activeScenarioId={selectedScenarioId} onToggle={toggleScenarioComparison} shownCost={shownCost} shownRate={(value) => shownNumber(value, preferences?.costDecimals)} />
       <ScenarioDecisionHistory records={scenarioDecisionRecords} shownCost={shownCost} />
-      <p className="scenario-local-disclaimer">Scenario drafts and decision notes are local to this browser and are not included in project backups.</p>
+      <p className="scenario-local-disclaimer">Scenario drafts and decision notes are saved with this project and included in project backups.</p>
     </section>
     {!resources.length ? <section className="resources-empty"><h2>No resources yet</h2><p>Add named resources in Cost Load and they will appear here automatically.</p><Link className="primary-button" to={projectRoutePath(project)}>Go to Cost Load</Link></section>
       : <>
@@ -429,14 +509,14 @@ export function ResourcesPage() {
                 </td>
                 <td className="resource-number-cell resource-cost-cell" title={resource.incompleteCostLines ? `${resource.incompleteCostLines} line(s) missing a calculable total cost` : 'Total cost across all matching Cost Load lines'}>{shownCost(resource.totalCost)}{resource.incompleteCostLines > 0 && <span className="resource-inline-warning" aria-label={`${resource.incompleteCostLines} incomplete cost lines`}>!</span>}</td>
                 <td className="resource-number-cell">{resource.costPercentage === null ? '—' : `${shownNumber(resource.costPercentage, 2)}%`}</td>
-                <td className="resource-status-cell"><span className={`resource-status resource-status-${resource.rateStatus}`} title={rateStatusText(resource)}>{resource.rateStatus === 'multiple' ? 'Multiple rates' : resource.rateStatus === 'missing' ? 'No rate' : resource.rateStatus === 'incomplete' ? 'Partial rate' : 'Ready'}</span>{resource.rateStatus === 'multiple' && resource.blankRateLines > 0 && <span className="resource-status resource-status-warning" title={`${resource.blankRateLines} matching row(s) are missing a rate`}>{resource.blankRateLines} missing</span>}{resource.incompleteQuantityLines > 0 && <span className="resource-status resource-status-warning" title={`${resource.incompleteQuantityLines} quantity line(s) incomplete`}>Qty partial</span>}</td>
+                <td className="resource-status-cell"><span className={`resource-status resource-status-${resource.rateStatus}`} title={rateStatusText(resource)}>{resourceRateStatusLabel(resource.rateStatus)}</span>{resource.rateStatus === 'multiple' && resource.blankRateLines > 0 && <span className="resource-status resource-status-warning" title={`${resource.blankRateLines} matching row(s) are missing a rate`}>{resource.blankRateLines} missing</span>}{resource.incompleteQuantityLines > 0 && <span className="resource-status resource-status-warning" title={`${resource.incompleteQuantityLines} quantity line(s) incomplete`}>Qty partial</span>}</td>
               </tr>
             })}</tbody>
           </table></div>}
       </>}
     {applyDialogOpen && applyConfirmation && <Modal title="Confirm scenario application" onClose={() => { setApplyDialogOpen(false); setApplyConfirmation(null); setApplyError('') }}>
       <form onSubmit={(event) => { event.preventDefault(); applyScenario() }}>
-        <div className="modal-body scenario-apply-body"><p>Apply <strong>{applyConfirmation.changedItems.length}</strong> resource-rate changes across <strong>{applyConfirmation.affectedRows}</strong> matching rows in <strong>{applyConfirmation.worksheetCount}</strong> worksheets?</p>
+        <div className="modal-body scenario-apply-body"><p>Apply <strong>{applyConfirmation.changedItems.length}</strong> resource-rate changes across <strong>{applyConfirmation.affectedRows}</strong> matching rows ({applyConfirmation.worksheetCount} worksheets, {applyConfirmation.changedItems.reduce((sum, item) => sum + item.unassignedRowCount, 0)} unassigned rows)?</p>
           <p>Comparable cost change: <strong>{shownCost(applyConfirmation.preview.comparableImpact)}</strong>. Newly priced: {shownCost(applyConfirmation.preview.newlyPricedCost)} across {applyConfirmation.preview.items.reduce((sum, item) => sum + item.newlyPricedRows, 0)} row(s). Incomplete rows: {applyConfirmation.preview.incompleteRows}.</p>
           {applyConfirmation.preview.incompleteRows > 0 && <p className="resource-warning">Known-cost subtotals are not full project totals.</p>}
           {(applyConfirmation.planning?.escalationAmount || applyConfirmation.planning?.contingencyAmount) ? <p>Planning-only adjustments (not applied to Cost Load): escalation {shownCost(applyConfirmation.planning.escalationAmount)}, contingency {shownCost(applyConfirmation.planning.contingencyAmount)}.</p> : null}
@@ -457,9 +537,9 @@ export function ResourcesPage() {
       currentFilter={filters[openFilter] ?? { ...DEFAULT_FILTER }}
        sortDirection={sort?.key === openFilter || (sort?.key === undefined && sort?.col === resourceColumns.find((column) => column.key === openFilter)?.index) ? sort.direction : null}
       hasSort={Boolean(sort)}
-      onApply={(next) => { setFilters((current) => ({ ...current, [openFilter]: next })); setOpenFilter(null) }}
-      onClear={() => { setFilters((current) => ({ ...current, [openFilter]: { ...DEFAULT_FILTER } })); setOpenFilter(null) }}
-       onSort={(direction) => { const column = resourceColumns.find((item) => item.key === openFilter); setSort(direction ? { col: column.index, ...(column.index >= COLUMN_DEFINITIONS.length ? { key: column.key } : {}), direction } : null); setOpenFilter(null) }}
+        onApply={(next) => { const nextFilters = { ...filters, [openFilter]: next }; setFilters(nextFilters); const active = Object.values(nextFilters).some((filter) => filter && (filter.search || filter.condition || filter.selected !== null)); setResourceSnapshot(active ? { projectId: project.id, ids: projectVisibleRowIds(resourceFilterRows, nextFilters, sort) } : null); setOpenFilter(null) }}
+        onClear={() => { const nextFilters = { ...filters, [openFilter]: { ...DEFAULT_FILTER } }; setFilters(nextFilters); const active = Object.values(nextFilters).some((filter) => filter && (filter.search || filter.condition || filter.selected !== null)); setResourceSnapshot(active ? { projectId: project.id, ids: projectVisibleRowIds(resourceFilterRows, nextFilters, sort) } : null); setOpenFilter(null) }}
+         onSort={(direction) => { const column = resourceColumns.find((item) => item.key === openFilter); const nextSort = direction ? { col: column.index, ...(column.index >= COLUMN_DEFINITIONS.length ? { key: column.key } : {}), direction } : null; setSort(nextSort); if (filteredResourceIds !== null) setResourceSnapshot({ projectId: project.id, ids: sortVisibleRowIds(resourceFilterRows, filteredResourceIds, nextSort, (row) => getProjectionValue(row, column.key)) }); setOpenFilter(null) }}
       onClose={() => setOpenFilter(null)}
       triggerElement={filterButtonRefs.current[openFilter]}
     />}

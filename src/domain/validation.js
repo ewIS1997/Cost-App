@@ -7,8 +7,11 @@ import { IMAGE_ATTACHMENT_MAX_BYTES, IMAGE_ATTACHMENT_MAX_DIMENSION } from './im
 import { validateReportRemarks } from './reportRemarks.js'
 import { validateReportDescriptions } from './reportDescriptions.js'
 import { validateReportItemText } from './reportItemText.js'
-import { validateBoqWorkbookBackup } from './boqWorkbookBackup.js'
+import { validateBoqWorkbookBackup, validateBoqWorkbookMetadata } from './boqWorkbookBackup.js'
 import { RFI_IMAGE_MAX_BYTES, validateRfiDocument, validateRfiDocumentV1, validateRfiDocumentV2, validateRfiDocumentV3, validateRfiDocumentV4, validateRfiDocumentV5, collectRfiImageIds, migrateRfiDocumentV1, migrateRfiDocumentV2, migrateRfiDocumentV3, migrateRfiDocumentV4, migrateRfiDocumentV5 } from './rfiDocument.js'
+import { validateDeletedProjectRevisionBackups } from './deletedRevisionBackup.js'
+import { validateScenarioCollection } from './resourceScenarios.js'
+import { validateScenarioDecisions } from './resourceScenarios.js'
 
 const own=(object,key)=>Object.prototype.hasOwnProperty.call(object,key)
 function numeric(value,label,errors,nullable=true) { if (nullable && value===null) return; if (typeof value!=='number' || !Number.isFinite(value) || Math.abs(value)>NUMERIC_ABSOLUTE_LIMIT) errors.push(`${label} must be ${nullable?'null or ':''}a finite number within ±${NUMERIC_ABSOLUTE_LIMIT}.`) }
@@ -73,6 +76,14 @@ export function validateProject(project,sheets) {
   if (typeof project.name!=='string'||!project.name.trim()||project.name.trim().length>PROJECT_NAME_LIMIT) errors.push(`Project name must be non-empty and at most ${PROJECT_NAME_LIMIT} characters.`)
   if (typeof project.darkMode!=='boolean') errors.push('Project darkMode must be boolean.')
   if (project.pricingFactor !== undefined && (typeof project.pricingFactor !== 'number' || !Number.isFinite(project.pricingFactor) || project.pricingFactor <= 0 || project.pricingFactor > 1)) errors.push('Project pricingFactor must be finite and greater than 0 and at most 1.')
+  if (project.costRevisionState !== undefined && !['draft', 'released'].includes(project.costRevisionState)) errors.push('Project costRevisionState must be draft or released.')
+  if (project.latestCostRevisionNumber !== undefined && project.latestCostRevisionNumber !== null && (!Number.isInteger(project.latestCostRevisionNumber) || project.latestCostRevisionNumber < 0)) errors.push('Project latestCostRevisionNumber must be null or a nonnegative integer.')
+  if (project.legacyBaselinePending !== undefined && typeof project.legacyBaselinePending !== 'boolean') errors.push('Project legacyBaselinePending must be boolean.')
+  if (project.revisionFamilyId !== undefined && (typeof project.revisionFamilyId !== 'string' || !project.revisionFamilyId.trim())) errors.push('Project revisionFamilyId must be a non-empty string.')
+  if (project.projectRevisionNumber !== undefined && (!Number.isInteger(project.projectRevisionNumber) || project.projectRevisionNumber < 0)) errors.push('Project projectRevisionNumber must be a nonnegative integer.')
+  if (project.sourceProjectId !== undefined && project.sourceProjectId !== null && (typeof project.sourceProjectId !== 'string' || !project.sourceProjectId)) errors.push('Project sourceProjectId must be a string or null.')
+  if (project.sourceReleaseId !== undefined && project.sourceReleaseId !== null && (typeof project.sourceReleaseId !== 'string' || !project.sourceReleaseId)) errors.push('Project sourceReleaseId must be a string or null.')
+  if (project.costRevisionState === 'released' && !Number.isInteger(project.latestCostRevisionNumber)) errors.push('A released project must have a latest cost revision number.')
   if (project.routeSlug!==undefined&&(typeof project.routeSlug!=='string'||!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(project.routeSlug))) errors.push('Project routeSlug must be a readable lowercase URL slug.')
   if (project.routeAliases!==undefined&&(!Array.isArray(project.routeAliases)||project.routeAliases.some((slug)=>typeof slug!=='string'||!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug))||new Set(project.routeAliases).size!==project.routeAliases.length)) errors.push('Project routeAliases must be unique readable lowercase URL slugs.')
   if(typeof project.id==='string'&&project.routeSlug===project.id)errors.push('Project routeSlug must not equal its internal ID.')
@@ -166,7 +177,7 @@ export function validateBackupAttachments(attachments, projects, sheets) {
   return errors
 }
 export function validateProjectBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||![1,2,3,4,5,6,7,8,9].includes(backup.schemaVersion)) return ['Unsupported project backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-project'||![1,2,3,4,5,6,7,8,9,10,11].includes(backup.schemaVersion)) return ['Unsupported project backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
   errors.push(...validateProject(backup.project,backup.sheets)); errors.push(...validateAssemblies(own(backup,'assemblies')?backup.assemblies:[],backup.project?.id)); errors.push(...validateBackupAttachments(backup.attachments,[backup.project],backup.sheets));
   if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, [backup.project], backup.schemaVersion))
@@ -180,14 +191,16 @@ export function validateProjectBackup(backup) {
     if (!Array.isArray(backup.boqWorkbooks)) errors.push('Project backup BOQ workbooks must be an array.')
     else errors.push(...validateSheetOwnedBoqBackups(backup.boqWorkbooks, [backup.project], backup.sheets ?? [], new Set((backup.sheets ?? []).map((sheet) => sheet.id))))
   }
+  if (backup.schemaVersion >= 10) errors.push(...validateCostRevisionBackup(backup.costRevisions, backup.costRevisionAssets, [backup.project]))
+  if (backup.schemaVersion >= 11 && !validateResourceScenarioDocument(backup.resourceScenarioDocument, backup.project?.id)) errors.push('Project resource scenario data is missing, invalid, or belongs to another project.')
   return errors
 }
 export function validateAllProjectsBackup(backup) {
-  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||![1,2,3,4,5,6,7,8,9].includes(backup.schemaVersion)) return ['Unsupported all-projects backup type or schema version.']
+  const errors=[]; if (backup?.backupType!=='boq-cost-load-all-projects'||![1,2,3,4,5,6,7,8,9,10,11,12,13].includes(backup.schemaVersion)) return ['Unsupported all-projects backup type or schema version.']
   if (!Number.isFinite(Date.parse(backup.exportedAt))) errors.push('Backup exportedAt timestamp is invalid.')
   const projects=backup.projects; const sheets=backup.sheets; const assemblies=own(backup,'assemblies')?backup.assemblies:[]
   if (!Array.isArray(projects)||!Array.isArray(sheets)||!Array.isArray(assemblies)) return errors.concat(['Backup projects, sheets, and assemblies must be arrays.'])
-  const projectIds=new Set(); const sheetIds=new Set(); const assemblyIds=new Set(); for (const project of projects) { if (projectIds.has(project.id)) errors.push(`Duplicate project id "${project.id}".`); projectIds.add(project.id); errors.push(...validateProject(project,sheets.filter((sheet)=>sheet.projectId===project.id))); errors.push(...validateAssemblies(assemblies.filter((assembly)=>assembly?.projectId===project.id),project.id)) }
+   const projectIds=new Set(); const sheetIds=new Set(); const assemblyIds=new Set(); const familyNumbers=new Set(); for (const project of projects) { if (projectIds.has(project.id)) errors.push(`Duplicate project id "${project.id}".`); projectIds.add(project.id); errors.push(...validateProject(project,sheets.filter((sheet)=>sheet.projectId===project.id))); errors.push(...validateAssemblies(assemblies.filter((assembly)=>assembly?.projectId===project.id),project.id)); if (project.revisionFamilyId !== undefined || project.projectRevisionNumber !== undefined) { const familyId=project.revisionFamilyId??project.id, number=project.projectRevisionNumber??0, key=`${familyId}\u0000${number}`; if(familyNumbers.has(key))errors.push(`Revision family ${familyId} has duplicate project revision number ${number}.`); familyNumbers.add(key) } }
   for(const sheet of sheets){if(sheetIds.has(sheet.id)) errors.push(`Duplicate sheet id "${sheet.id}" in all-projects backup.`);sheetIds.add(sheet.id)}
   if (sheets.some((sheet)=>!projectIds.has(sheet.projectId))) errors.push('Backup contains a sheet referencing a missing project.')
   if (assemblies.some((assembly)=>!assembly||!projectIds.has(assembly.projectId))) errors.push('Backup contains an assembly referencing a missing project.')
@@ -211,10 +224,145 @@ export function validateAllProjectsBackup(backup) {
     else errors.push(...validateSheetOwnedBoqBackups(backup.boqWorkbooks, projects, sheets, sheetIds))
   }
   if (backup.schemaVersion >= 2) errors.push(...validateRfiBackup(backup.rfiDocuments, backup.rfiImages, projects, backup.schemaVersion))
+  if (backup.schemaVersion >= 10) errors.push(...validateCostRevisionBackup(backup.costRevisions, backup.costRevisionAssets, projects))
+  if (backup.schemaVersion >= 11) {
+    if (!Array.isArray(backup.projectFamilies)) errors.push('Project families must be an array.')
+    else {
+      const familyById = new Map()
+      for (const family of backup.projectFamilies) {
+        if (!family || typeof family.id !== 'string' || !family.id || familyById.has(family.id)
+          || typeof family.name !== 'string' || !family.name.trim() || !Number.isInteger(family.nextRevisionNumber) || family.nextRevisionNumber < 1) {
+          errors.push('Project family record is malformed or duplicated.'); continue
+        }
+        familyById.set(family.id, family)
+      }
+      for (const family of familyById.values()) {
+        const members = projects.filter((project) => (project.revisionFamilyId ?? project.id) === family.id)
+        if (!members.length || !members.some((project) => project.id === family.selectedRevisionId)
+          || family.nextRevisionNumber <= Math.max(...members.map((project) => project.projectRevisionNumber ?? 0))) {
+          errors.push(`Project family ${family.id} has missing revisions, invalid selection, or an invalid next revision number.`)
+        }
+      }
+      for (const project of projects) if (!familyById.has(project.revisionFamilyId ?? project.id)) errors.push(`Project ${project.id} has no project family record.`)
+    }
+  }
+  if (backup.schemaVersion >= 12) {
+    errors.push(...validateDeletedProjectRevisionBackups(backup.deletedProjectRevisions, projects, backup.projectFamilies ?? []))
+    for (const entry of Array.isArray(backup.deletedProjectRevisions) ? backup.deletedProjectRevisions : []) {
+      const records = entry?.records
+      if (!entry?.project || !records || !Array.isArray(records.sheets)
+        || !Array.isArray(records.assemblies) || !Array.isArray(records.attachments)
+        || !Array.isArray(records.attachmentBlobs) || !Array.isArray(records.boqSheetWorkbooks)
+        || !Array.isArray(records.boqWorkbookBlobs) || !Array.isArray(records.rfiImageBlobs)
+        || !Array.isArray(records.costRevisions) || !Array.isArray(records.costRevisionAssets)) continue
+      if (backup.schemaVersion >= 13 && !validateResourceScenarioDocument(records.resourceScenarioDocument, entry.revisionId)) errors.push(`Deleted revision ${entry.revisionId} has invalid or missing resource scenario data.`)
+      const archivedProject = entry.project
+      const archivedSheets = records.sheets
+      errors.push(...validateProject(archivedProject, archivedSheets).map((message) => `Deleted revision ${entry.revisionId}: ${message}`))
+      errors.push(...validateAssemblies(records.assemblies, entry.revisionId).map((message) => `Deleted revision ${entry.revisionId}: ${message}`))
+      const attachmentBackups = records.attachments.map((metadata) => {
+        const blob = records.attachmentBlobs.find((item) => item.id === metadata.id)
+        return { ...metadata, data: blob?.blobData, mimeType: blob?.blobType ?? metadata.mimeType }
+      })
+      errors.push(...validateBackupAttachments(attachmentBackups, [archivedProject], archivedSheets).map((message) => `Deleted revision ${entry.revisionId}: ${message}`))
+      const workbookBackups = records.boqSheetWorkbooks.map((metadata) => {
+        const blob = records.boqWorkbookBlobs.find((item) => item.workbookId === metadata.workbookId)
+        return { metadata, data: blob?.blobData }
+      })
+      errors.push(...validateSheetOwnedBoqBackups(workbookBackups, [archivedProject], archivedSheets, new Set(archivedSheets.map((sheet) => sheet.id))))
+      const rfiDocuments = records.rfiDocument ? [records.rfiDocument] : []
+      const rfiImages = records.rfiImageBlobs.map((image) => ({ ...image, data: image.blobData }))
+      errors.push(...validateRfiBackup(rfiDocuments, rfiImages, [archivedProject], 12))
+      const costAssets = records.costRevisionAssets.map((asset) => ({ ...asset, data: asset.blobData }))
+      errors.push(...validateCostRevisionBackup(records.costRevisions, costAssets, [archivedProject]))
+    }
+  }
+  if (backup.schemaVersion >= 13) errors.push(...validateResourceScenarioDocuments(backup.resourceScenarioDocuments, projects))
   return errors
 }
 
-function validateSheetOwnedBoqBackups(records, projects, sheets, sheetIds) {
+export function validateResourceScenarioDocument(document, projectId) {
+  return Boolean(document && document.projectId === projectId && validateScenarioCollection(document.scenarios)
+    && validateScenarioDecisions(document.decisions, document.scenarios))
+}
+
+export function validateResourceScenarioDocuments(documents, projects) {
+  if (!Array.isArray(documents)) return ['Resource scenario documents must be an array.']
+  const projectIds = new Set(projects.map((project) => project.id)), seen = new Set(), errors = []
+  for (const document of documents) {
+    if (!validateResourceScenarioDocument(document, document?.projectId) || !projectIds.has(document.projectId) || seen.has(document.projectId)) {
+      errors.push('Resource scenario document is invalid, duplicated, or references a missing project.')
+    }
+    if (document?.projectId) seen.add(document.projectId)
+  }
+  for (const project of projects) if (!seen.has(project.id)) errors.push(`Project ${project.id} has no resource scenario document.`)
+  return errors
+}
+
+function validateCostRevisionBackup(revisions, assets, projects) {
+  const errors = []
+  if (!Array.isArray(revisions) || !Array.isArray(assets)) return ['Cost revision history and assets must be arrays.']
+  const projectIds = new Set(projects.map((project) => project.id))
+  const revisionIds = new Set(), revisionProject = new Map(), assetIds = new Set(), byProject = new Map()
+  for (const revision of revisions) {
+    if (!revision || !projectIds.has(revision.projectId) || typeof revision.id !== 'string' || !revision.id || revisionIds.has(revision.id)
+      || !Number.isInteger(revision.number) || revision.number < 0 || !Number.isFinite(Date.parse(revision.releasedAt))
+      || typeof revision.note !== 'string' || !revision.note.trim() || revision.note.length > 1000 || revision.snapshotVersion !== 1
+      || revision.snapshot?.version !== 1 || !Array.isArray(revision.snapshot?.sheets) || !Array.isArray(revision.artifacts)) {
+      errors.push('Cost revision record is malformed or has invalid ownership.'); continue
+    }
+    if (!revision.snapshot.project || typeof revision.snapshot.project !== 'object'
+      || !Array.isArray(revision.snapshot.assemblies)
+      || !Array.isArray(revision.snapshot.attachments)
+      || !Array.isArray(revision.snapshot.boqWorkbooks)) {
+      errors.push(`Revision ${revision.number} snapshot is missing project or asset metadata.`)
+      continue
+    }
+    revisionIds.add(revision.id)
+    revisionProject.set(revision.id, revision.projectId)
+    const values = byProject.get(revision.projectId) ?? []
+    values.push(revision.number); byProject.set(revision.projectId, values)
+  }
+  for (const [projectId, values] of byProject) {
+    const sorted = [...values].sort((a, b) => a - b)
+    if (new Set(sorted).size !== sorted.length || sorted.some((value, index) => value !== index)) errors.push(`Project ${projectId} has non-sequential or duplicate cost revisions.`)
+    const project = projects.find((item) => item.id === projectId)
+    if (project?.latestCostRevisionNumber !== sorted.at(-1)) errors.push(`Project ${projectId} latest cost revision number does not match its history.`)
+  }
+  for (const project of projects) if (project.latestCostRevisionNumber !== undefined && project.latestCostRevisionNumber !== null
+    && !byProject.get(project.id)?.includes(project.latestCostRevisionNumber)) errors.push(`Project ${project.id} latest cost revision is missing from its history.`)
+  const assetsById = new Map()
+  for (const asset of assets) {
+    if (!asset || typeof asset.id !== 'string' || assetIds.has(asset.id) || !revisionIds.has(asset.revisionId)
+      || !projectIds.has(asset.projectId) || revisionProject.get(asset.revisionId) !== asset.projectId || typeof asset.data !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(asset.data)
+      || !asset.data.length || asset.data.length > 140 * 1024 * 1024
+      || (asset.sha256 !== undefined && (typeof asset.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(asset.sha256)))) errors.push('Cost revision asset is malformed or has invalid ownership.')
+    else { assetIds.add(asset.id); assetsById.set(asset.id, asset) }
+  }
+  for (const revision of revisions) if (revision?.id) {
+    const ownedAssets = assets.filter((asset) => asset?.revisionId === revision.id && asset?.projectId === revision.projectId)
+    const ownedById = new Map(ownedAssets.map((asset) => [asset.id, asset]))
+    const requireAsset = (assetId, kind, label) => {
+      if (typeof assetId !== 'string' || !assetId) { errors.push(`Revision ${revision.number} ${label} asset reference is invalid.`); return }
+      const asset = ownedById.get(assetId)
+      if (!asset || asset.kind !== kind || !assetsById.has(assetId)) errors.push(`Revision ${revision.number} references a missing or invalid ${label} asset.`)
+    }
+    for (const attachment of revision.snapshot?.attachments ?? []) {
+      if (attachment?.assetId == null) errors.push(`Revision ${revision.number} attachment is missing its image asset reference.`)
+      else requireAsset(attachment.assetId, 'attachment-image', 'attachment image')
+    }
+    for (const workbook of revision.snapshot?.boqWorkbooks ?? []) {
+      if (workbook?.assetId == null) errors.push(`Revision ${revision.number} original BOQ is missing its asset reference.`)
+      else requireAsset(workbook.assetId, 'original-boq', 'original BOQ')
+      if (workbook?.issuedAssetId != null) requireAsset(workbook.issuedAssetId, 'priced-boq', 'issued priced BOQ')
+    }
+    for (const artifact of revision.artifacts ?? []) if (artifact?.assetId != null) requireAsset(artifact.assetId, 'priced-boq', 'issued priced BOQ')
+  }
+  for (const project of projects) if (project.costRevisionState === 'released' && !byProject.has(project.id)) errors.push(`Released project ${project.id} has no cost revision history.`)
+  return errors
+}
+
+export function validateSheetOwnedBoqBackups(records, projects, sheets, sheetIds) {
   const errors = []
   const projectById = new Map(projects.map((project) => [project.id, project]))
   const sheetById = new Map(sheets.map((sheet) => [sheet.id, sheet]))
@@ -241,6 +389,35 @@ function validateSheetOwnedBoqBackups(records, projects, sheets, sheetIds) {
   for (const project of projects) for (const item of project.unassignedItems ?? []) {
     if (item.sourceItemId) assertSameProject(item.sourceItemId, project.id)
     for (const row of item.rows ?? []) if (row.sourceItemId) assertSameProject(row.sourceItemId, project.id)
+  }
+  return errors
+}
+
+export function validateSheetOwnedBoqMetadata(records, projects, sheets, sheetIds) {
+  const errors = []
+  const projectById = new Map(projects.map((project) => [project.id, project]))
+  const sheetById = new Map(sheets.map((sheet) => [sheet.id, sheet]))
+  const owners = new Set(), workbookIds = new Set(), references = new Map()
+  for (const metadata of records) {
+    const projectId = metadata?.projectId, sheetId = metadata?.sheetId
+    const ownerKey = `${projectId}:${sheetId}`
+    if (!projectById.has(projectId) || !sheetIds.has(sheetId) || sheetById.get(sheetId)?.projectId !== projectId || owners.has(ownerKey)) errors.push(`Project ${projectId} has invalid or duplicate worksheet BOQ ownership.`)
+    if (metadata?.workbookId && workbookIds.has(metadata.workbookId)) errors.push('BOQ workbook IDs must be unique.')
+    owners.add(ownerKey)
+    if (metadata?.workbookId) workbookIds.add(metadata.workbookId)
+    errors.push(...validateBoqWorkbookMetadata(metadata, projectId))
+    for (const reference of Array.isArray(metadata?.references) ? metadata.references : []) {
+      if (references.has(reference.sourceItemId)) errors.push(`Imported source item ${reference.sourceItemId} is referenced by multiple workbooks.`)
+      else references.set(reference.sourceItemId, { projectId, sheetId })
+    }
+  }
+  const checkOwner = (sourceItemId, projectId) => {
+    if (references.get(sourceItemId)?.projectId !== projectId) errors.push(`Imported item ${sourceItemId} has no original workbook reference in project ${projectId}.`)
+  }
+  for (const sheet of sheets) for (const row of sheet.data?.rows ?? []) if (row.sourceItemId) checkOwner(row.sourceItemId, sheet.projectId)
+  for (const project of projects) for (const item of project.unassignedItems ?? []) {
+    if (item.sourceItemId) checkOwner(item.sourceItemId, project.id)
+    for (const row of item.rows ?? []) if (row.sourceItemId) checkOwner(row.sourceItemId, project.id)
   }
   return errors
 }

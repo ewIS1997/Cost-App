@@ -15,8 +15,11 @@ import { ResourcesPage } from '../pages/ResourcesPage.jsx'
 import { RfiPage } from '../pages/RfiPage.jsx'
 import { UploadBoqPage } from '../pages/UploadBoqPage.jsx'
 import { OriginalBoqPage } from '../pages/OriginalBoqPage.jsx'
-import { listProjectsWithSheetCounts } from '../database/repositories.js'
+import { RevisionCenterPage } from '../pages/RevisionCenterPage.jsx'
+import { listAllProjectsWithSheetCounts, selectProjectRevision } from '../database/repositories.js'
 import { canonicalProjectRoutePath, findProjectByRouteSegment } from '../domain/projectRoutes.js'
+import { ensureLegacyCostBaseline } from '../features/cost-revisions/prepareCostRelease.js'
+import { startCostRevision } from '../database/costRevisionRepository.js'
 
 export function App() {
   return (
@@ -33,6 +36,7 @@ export function App() {
           <Route path="/projects/:projectRoute/summary" element={<ProjectRoute section="summary"><SummaryPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/reports" element={<ProjectRoute section="reports"><ReportsPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/rfi" element={<ProjectRoute section="rfi"><RfiPage /></ProjectRoute>} />
+          <Route path="/projects/:projectRoute/revisions" element={<ProjectRoute section="revisions"><RevisionCenterPage /></ProjectRoute>} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/projects" replace state={{ unknownRoute: true }} />} />
         </Routes>
@@ -47,16 +51,34 @@ function ProjectRoute({ children, section }) {
     let cancelled = false
     const openProject = async () => {
       try {
-        const projects = await listProjectsWithSheetCounts()
+        const projects = await listAllProjectsWithSheetCounts()
         if (cancelled) return
         const project = findProjectByRouteSegment(projects, projectRoute)
         if (!project) { notify('That project no longer exists.', 'error'); navigate('/projects', { replace: true }); return }
         const canonicalPath = canonicalProjectRoutePath(projects, projectRoute, section)
         if (location.pathname !== canonicalPath) { navigate(`${canonicalPath}${location.search}${location.hash}`, { replace: true }); return }
-        const loaded = await load(project.id)
+        // Flush/approve leaving the current workspace before changing the target's
+        // legacy cost checkpoint state. A cancelled navigation must not unlock another project.
+        await useWorkspaceStore.getState().guardNavigation()
+        if (cancelled) return
+        await selectProjectRevision(project.revisionFamilyId ?? project.id, project.id)
+        if (cancelled) return
+        let transitioned = false
+        if (section !== 'revisions' && project.costRevisionState === 'released') {
+          await startCostRevision(project.id)
+          transitioned = true
+        }
+        if (cancelled) return
+        const loaded = await load(project.id, transitioned)
         if (cancelled) return
         if (!loaded) { notify('That project no longer exists.', 'error'); navigate('/projects', { replace: true }) }
-        else setReadyRoute(projectRoute)
+        else {
+          if (loaded.project.legacyBaselinePending) {
+            try { await ensureLegacyCostBaseline(project.id); useWorkspaceStore.getState().clear(); await load(project.id, true) }
+            catch (error) { notify(`Could not save the optional legacy cost checkpoint. The project remains editable; reopening it will retry. ${error.message}`, 'warning') }
+          }
+          if (!cancelled) setReadyRoute(projectRoute)
+        }
       } catch (error) {
         if (!cancelled) { notify(`Unable to open project: ${error.message}`, 'error'); navigate('/projects', { replace: true }) }
       }

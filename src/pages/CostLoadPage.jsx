@@ -11,6 +11,7 @@ import { ROW_LIMIT } from '../domain/constants.js'
 import { normalizeBoqCode } from '../domain/normalization.js'
 import { countAssignedBoqItems } from '../domain/boqItemIdentity.js'
 import { projectVisibleRowIds } from '../domain/projection.js'
+import { hasActiveFilters, reconcileNewVisibleIds } from '../features/filtering/visibleRowSnapshot.js'
 import { notify, useUiStore } from '../stores/uiStore.js'
 import { AssemblyDialog } from '../features/assemblies/AssemblyDialog.jsx'
 import { RemarkEditor } from '../features/report-remarks/RemarkEditor.jsx'
@@ -21,6 +22,8 @@ import { BoqPricedExportDialog } from '../features/upload-boq/BoqPricedExportDia
 import { isSheetPristineForBoqImport, loadBoqWorkbookMetadata, removeOriginalBoq, savePricingFactor, sheetHasImageAttachments } from '../database/boqRepository.js'
 import { effectivePricingFactor } from '../features/upload-boq/boqPricing.js'
 import { projectRoutePath } from '../domain/projectRoutes.js'
+
+const EMPTY_ROWS = []
 
 export function CostLoadPage() {
   const gridActions = useRef(null)
@@ -44,8 +47,48 @@ export function CostLoadPage() {
   const [showImages, setShowImages] = useState(() => { try { return localStorage.getItem('boq-cost-load-show-images') !== 'false' } catch { return true } })
   const preferences=useUiStore((state)=>state.preferences)
   const { project, sheets, assemblies, activeSheetId, mutateSheet } = useWorkspaceStore()
+  const costReadOnly = project?.costRevisionState === 'released'
   const seedPhrases = useMemo(() => sheets.flatMap((item) => [...Object.values(item.data.reportRemarks ?? {}), ...Object.values(item.data.reportItemText ?? {}).map((text) => text.remark)].flatMap(extractRemarkPhrases)), [sheets])
   const sheet = sheets.find((item) => item.id === activeSheetId)
+  const rows = sheet?.data.rows ?? EMPTY_ROWS
+  const scopeKey = `${project?.id ?? ''}:${sheet?.id ?? ''}`
+  const filtersActive = hasActiveFilters(sheet?.data.filters)
+  const [filterProjection, setFilterProjection] = useState(() => sheet
+    ? { scopeKey, knownIds: rows.map((row) => row.id), ids: projectVisibleRowIds(rows, sheet.data.filters, sheet.data.sort) }
+    : null)
+  const rowIds = useMemo(() => new Set(rows.map((row) => row.id)), [rows])
+  const projectionIsCurrent = filterProjection?.scopeKey === scopeKey
+  const projectionRowsChanged = projectionIsCurrent && (
+    filterProjection.knownIds.length !== rows.length
+    || filterProjection.knownIds.some((id) => !rowIds.has(id))
+  )
+  const reconciledProjection = filtersActive && projectionIsCurrent
+    ? reconcileNewVisibleIds({
+      rows,
+      knownIds: filterProjection.knownIds,
+      visibleIds: filterProjection.ids,
+      filters: sheet.data.filters,
+      sort: sheet.data.sort,
+    })
+    : null
+  const visibleIds = !filtersActive
+    ? projectVisibleRowIds(rows, sheet?.data.filters, sheet?.data.sort)
+    : projectionIsCurrent
+      ? reconciledProjection.visibleIds
+      : projectVisibleRowIds(rows, sheet?.data.filters, sheet?.data.sort)
+  if (sheet && (!projectionIsCurrent || (filtersActive && projectionRowsChanged))) {
+    setFilterProjection({
+      scopeKey,
+      knownIds: rows.map((row) => row.id),
+      ids: filtersActive ? reconciledProjection?.visibleIds ?? visibleIds : visibleIds,
+    })
+  }
+  const captureFilterProjection = (ids, nextFilters = sheet.data.filters) => setFilterProjection({
+    scopeKey,
+    knownIds: rows.map((row) => row.id),
+    ids: hasActiveFilters(nextFilters) ? ids : projectVisibleRowIds(rows, nextFilters, sheet.data.sort),
+  })
+  const rowsById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows])
   useEffect(() => {
     if (!boqMenuOpen) return undefined
     const onPointerDown = (event) => { if (!boqMenuRef.current?.contains(event.target)) setBoqMenuOpen(false) }
@@ -97,9 +140,6 @@ export function CostLoadPage() {
       : 'Upload requires an empty project; preview and priced download require an original BOQ.'
   if (!project || !sheet) return <div className="placeholder-panel">Loading workspace…</div>
   const remarkVisible = !sheet.data.hiddenColumnKeys.includes('remark')
-  const rows = sheet.data.rows
-  const visibleIds = projectVisibleRowIds(rows, sheet.data.filters, sheet.data.sort)
-  const rowsById = new Map(rows.map((row) => [row.id, row]))
   const visibleRows = visibleIds.map((id) => rowsById.get(id)).filter(Boolean)
   const total = visibleRows.reduce((sum, row) => sum + (getRowDerivedValues(row).totalCost ?? 0), 0)
   const usedCost = visibleRows.reduce((sum, row) => sum + (getRowDerivedValues(row).usedCost ?? 0), 0)
@@ -212,18 +252,18 @@ export function CostLoadPage() {
     <div className="cost-toolbar" role="group" aria-label="Worksheet tools">
       <div className="cost-toolbar-group" role="group" aria-label="Rows">
         <div className="cost-toolbar-group-actions">
-          <button type="button" className="tool-button primary-tool-button" disabled={rows.length >= ROW_LIMIT} onClick={addFirstRow} title="Append a blank row"><Plus aria-hidden="true" /><span>Add Row</span></button>
-          <button type="button" className="tool-button insert-row-button" disabled={rows.length >= ROW_LIMIT} onClick={() => gridActions.current?.insertBelow()} title="Insert a blank row below the active row"><ListPlus aria-hidden="true" /><span>Insert Below</span></button>
+          <button type="button" className="tool-button primary-tool-button" disabled={costReadOnly || rows.length >= ROW_LIMIT} onClick={addFirstRow} title={costReadOnly ? 'Start a new revision before editing costs.' : 'Append a blank row'}><Plus aria-hidden="true" /><span>Add Row</span></button>
+          <button type="button" className="tool-button insert-row-button" disabled={costReadOnly || rows.length >= ROW_LIMIT} onClick={() => gridActions.current?.insertBelow()} title={costReadOnly ? 'Start a new revision before editing costs.' : 'Insert a blank row below the active row'}><ListPlus aria-hidden="true" /><span>Insert Below</span></button>
         </div>
       </div>
       <div className="cost-toolbar-group" role="group" aria-label="Excel">
-        <ExcelExchangeControls actionsRef={excelActions} importStatusId="cost-load-excel-status" onStatusChange={setExcelStatus} projectName={project.name} sheet={sheet} />
+        <ExcelExchangeControls actionsRef={excelActions} importStatusId="cost-load-excel-status" onStatusChange={setExcelStatus} projectName={project.name} sheet={sheet} readOnly={costReadOnly} />
         {excelStatus.linked && <small id="cost-load-excel-status" className="cost-toolbar-status" title="Excel import unavailable for workbook-backed BOQs." role="status" aria-live="polite">Excel import unavailable for workbook-backed BOQs.</small>}
       </div>
       <div className="cost-toolbar-group cost-toolbar-boq-group" role="group" aria-label="Original BOQ">
         <div className="cost-toolbar-group-actions">
           <div className="boq-upload-dropdown" ref={boqMenuRef}>
-            <button type="button" className="tool-button" aria-haspopup="menu" aria-controls="cost-load-boq-menu" aria-expanded={boqMenuOpen} onClick={() => setBoqMenuOpen((open) => !open)} title="Manage the original BOQ for this worksheet">{boqMetadata ? 'BOQ options' : 'Upload BOQ'}<ChevronDown aria-hidden="true" /></button>
+            <button type="button" className="tool-button" disabled={costReadOnly} aria-haspopup="menu" aria-controls="cost-load-boq-menu" aria-expanded={boqMenuOpen} onClick={() => setBoqMenuOpen((open) => !open)} title={costReadOnly ? 'Start a new revision before changing the original BOQ.' : 'Manage the original BOQ for this worksheet'}>{boqMetadata ? 'BOQ options' : 'Upload BOQ'}<ChevronDown aria-hidden="true" /></button>
             {boqMenuOpen && <div id="cost-load-boq-menu" className="boq-upload-menu" role="menu" aria-label="Original BOQ actions">
               {!boqMetadata && <button type="button" role="menuitem" disabled={boqUploadDisabled} onClick={() => void startBoqUpload('upload')}><Plus aria-hidden="true" />Upload BOQ</button>}
                {boqMetadata && <><button type="button" role="menuitem" disabled={boqBusy} onClick={() => void startBoqUpload('replace')}><RefreshCw aria-hidden="true" />Replace BOQ</button><button type="button" role="menuitem" className="danger-menu-item" disabled={boqBusy} onClick={() => void openRemoveBoqConfirmation()}><Trash2 aria-hidden="true" />Remove BOQ</button></>}
@@ -232,7 +272,7 @@ export function CostLoadPage() {
           <button type="button" className="tool-button" disabled={!boqMetadata} aria-describedby={!boqMetadata ? 'cost-load-boq-status' : undefined} onClick={() => void openOriginalBoq('original-boq')} title="View the saved original workbook read-only">Preview Original BOQ</button>
           <label className="pricing-factor-control">
             <span>Cost Share</span>
-            {boqMetadata ? <input name="pricingFactor" aria-label="Cost Share" aria-invalid={Boolean(pricingError)} aria-describedby={pricingError ? 'pricing-factor-error' : undefined} inputMode="decimal" autoComplete="off" value={pricingDraft ?? effectivePricingFactor(project).toFixed(2)} onFocus={() => { if (pricingDraft === null) setPricingDraft(effectivePricingFactor(project).toFixed(2)) }} onChange={(event) => { setPricingDraft(event.target.value); setPricingError('') }} onBlur={async () => { if (pricingDraft === null) return; const value = pricingDraft.trim() === '' ? null : Number(pricingDraft); try { const saved = await savePricingFactor(project.id, value); useWorkspaceStore.getState().syncProject(saved); setPricingDraft(null); setPricingError('') } catch (error) { setPricingError(error.message) } }} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }} /> : <strong className="pricing-factor-value">{effectivePricingFactor(project).toFixed(2)}</strong>}
+            {boqMetadata ? <input name="pricingFactor" readOnly={costReadOnly} aria-label="Cost Share" aria-invalid={Boolean(pricingError)} aria-describedby={pricingError ? 'pricing-factor-error' : undefined} inputMode="decimal" autoComplete="off" value={pricingDraft ?? String(effectivePricingFactor(project))} onFocus={() => { if (!costReadOnly && pricingDraft === null) setPricingDraft(String(effectivePricingFactor(project))) }} onChange={(event) => { setPricingDraft(event.target.value); setPricingError('') }} onBlur={async () => { if (pricingDraft === null || costReadOnly) return; const value = pricingDraft.trim() === '' ? null : Number(pricingDraft); if (value === effectivePricingFactor(project)) { setPricingDraft(null); return } try { const saved = await savePricingFactor(project.id, value); useWorkspaceStore.getState().syncProject(saved); setPricingDraft(null); setPricingError('') } catch (error) { setPricingError(error.message) } }} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }} /> : <strong className="pricing-factor-value">{effectivePricingFactor(project).toFixed(2)}</strong>}
             {pricingError && <small id="pricing-factor-error" role="alert">{pricingError}</small>}
           </label>
           <button type="button" className="tool-button" disabled={!boqMetadata} aria-describedby={!boqMetadata ? 'cost-load-boq-status' : undefined} title={boqMetadata ? 'Preview validated selling prices and workbook changes.' : 'Upload an original BOQ first.'} onClick={() => setPricedExportOpen(true)}>Download Priced BOQ</button>
@@ -254,7 +294,7 @@ export function CostLoadPage() {
         <div className="workbook-tab-strip">
           <SheetTabs />
         </div>
-        <CostGrid key={sheet.id} sheet={sheet} showHistoryControls={false} actionsRef={gridActions} onAddFirstRow={addFirstRow} onImportExcel={() => excelActions.current?.openImport()} importExcelDisabled={excelStatus.linked || excelStatus.importing} importExcelDisabledReason={excelStatus.linked ? 'Import is unavailable for workbook-backed BOQs.' : 'An import is already in progress.'} onUploadBoq={() => void startBoqUpload(boqMetadata ? 'replace' : 'upload')} uploadBoqDisabled={boqMetadata ? false : boqUploadDisabled} uploadBoqDisabledReason={boqUploadReason} onSelectionSummary={setSelectionSummary} onRequestSaveAssembly={setAssemblySource} onRequestReportRemark={(target) => {
+        <CostGrid key={`${project.id}:${sheet.id}`} sheet={sheet} visibleIds={visibleIds} onFilterProjection={captureFilterProjection} showHistoryControls={false} actionsRef={gridActions} onAddFirstRow={addFirstRow} onImportExcel={() => excelActions.current?.openImport()} importExcelDisabled={excelStatus.linked || excelStatus.importing} importExcelDisabledReason={excelStatus.linked ? 'Import is unavailable for workbook-backed BOQs.' : 'An import is already in progress.'} onUploadBoq={() => void startBoqUpload(boqMetadata ? 'replace' : 'upload')} uploadBoqDisabled={boqMetadata ? false : boqUploadDisabled} uploadBoqDisabledReason={boqUploadReason} onSelectionSummary={setSelectionSummary} onRequestSaveAssembly={setAssemblySource} onRequestReportRemark={(target) => {
          const state = useWorkspaceStore.getState()
          const resolved = resolveReportRemarkTarget(state.sheets, target)
          if (resolved) setReportRemarkTarget({ ...resolved, initialValue: getReportRemark(state.sheets, resolved) })

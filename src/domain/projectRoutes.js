@@ -1,3 +1,11 @@
+import { PROJECT_NAME_LIMIT } from './constants.js'
+
+export function createProjectRevisionName(name, number) {
+  const suffix = ` — Project Rev ${number}`
+  const available = Math.max(1, PROJECT_NAME_LIMIT - suffix.length)
+  return `${String(name ?? '').trim().slice(0, available).trimEnd()}${suffix}`
+}
+
 export function slugifyProjectName(name) {
   const slug = String(name ?? '')
     .normalize('NFKD')

@@ -10,7 +10,7 @@ import { exportCostLoadToExcel, parseCostLoadExcel } from './excelExchange.js'
 import { listSheetAttachments } from '../../database/repositories.js'
 import { loadBoqWorkbookMetadata } from '../../database/boqRepository.js'
 
-export function ExcelExchangeControls({ projectName, sheet, actionsRef, importStatusId, onStatusChange }) {
+export function ExcelExchangeControls({ projectName, sheet, actionsRef, importStatusId, onStatusChange, readOnly = false }) {
   const fileInputRef = useRef(null)
   const [pendingImport, setPendingImport] = useState(null)
   const [importing, setImporting] = useState(false)
@@ -83,7 +83,7 @@ export function ExcelExchangeControls({ projectName, sheet, actionsRef, importSt
     <div className="excel-exchange-controls cost-toolbar-group-actions">
       <input ref={fileInputRef} className="visually-hidden" type="file" accept=".xlsx,.xls,.xlsm" aria-label="Choose Excel workbook to import" onChange={selectFile} />
       <button type="button" className="tool-button" onClick={() => void exportExcel()} title="Export a grouped workbook for review; this layout cannot be imported as a worksheet replacement."><Download aria-hidden="true" /><span>Export Excel</span></button>
-      <button type="button" className="tool-button" onClick={openImport} disabled={importing || linked} aria-describedby={linked && importStatusId ? importStatusId : undefined} title={linked ? 'Import Excel replacement is blocked for workbook-backed projects.' : 'Import an Excel workbook into the active worksheet'}><Upload aria-hidden="true" /><span>{importing ? 'Importing…' : 'Import Excel'}</span></button>
+      <button type="button" className="tool-button" onClick={openImport} disabled={readOnly || importing || linked} aria-describedby={linked && importStatusId ? importStatusId : undefined} title={readOnly ? 'Start a new revision before importing changes.' : linked ? 'Import Excel replacement is blocked for workbook-backed projects.' : 'Import an Excel workbook into the active worksheet'}><Upload aria-hidden="true" /><span>{importing ? 'Importing…' : 'Import Excel'}</span></button>
     </div>
     {pendingImport && <Modal title="Replace active worksheet?" onClose={() => setPendingImport(null)}>
       <div className="modal-body">

@@ -6,9 +6,17 @@ test('action copy distinguishes loading, unavailable, no-ready, partial, and bus
   assert.equal(getDownloadActionLabel({ busy: false, loading: true, hasPlan: false, error: '', readyCount: 0 }), 'Preparing preview…')
   assert.equal(getDownloadActionLabel({ busy: false, loading: false, hasPlan: false, error: 'failed', readyCount: 0 }), 'Download unavailable')
   assert.equal(getDownloadActionLabel({ busy: false, loading: false, hasPlan: true, error: '', readyCount: 0 }), 'No items ready to download')
+  assert.equal(getDownloadActionLabel({ busy: false, loading: false, hasPlan: true, error: '', readyCount: 0, remarkCount: 2 }), 'Download BOQ with 2 remarks')
   assert.equal(getDownloadActionLabel({ busy: false, loading: false, hasPlan: true, error: '', readyCount: 1 }), 'Download BOQ with 1 priced item')
   assert.equal(getDownloadActionLabel({ busy: false, loading: false, hasPlan: true, error: '', readyCount: 3 }), 'Download BOQ with 3 priced items')
   assert.equal(getDownloadActionLabel({ busy: true, loading: false, hasPlan: true, error: '', readyCount: 1 }), 'Preparing download…')
+})
+
+test('remarks-only outcome explains that original prices remain unchanged', () => {
+  assert.deepEqual(getExportOutcome(0, 4, 2), {
+    title: 'Ready to download Report remarks',
+    message: '2 items have a safe Report remark to export. Original Rate and Amount values will remain unchanged.',
+  })
 })
 
 test('outcome explains partial items remain untouched and does not promise specific unmapped fields', () => {

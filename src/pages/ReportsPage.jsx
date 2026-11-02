@@ -6,6 +6,7 @@ import { COLUMN_DEFINITIONS } from '../domain/columns.js'
 import { COLUMN_WIDTH_MAX, DEFAULT_FILTER, FILL_CELL_LIMIT } from '../domain/constants.js'
 import { createProjectSummaryRows } from '../domain/reportRows.js'
 import { createVisibleReportSummaryRows, reportVisibleRowIds } from '../domain/reportOrdering.js'
+import { hasActiveFilters, reconcileNewVisibleIds, resolveVisibleRows } from '../features/filtering/visibleRowSnapshot.js'
 import { createReportDetailRows } from '../domain/reportDetailRows.js'
 import { summarizeProject } from '../domain/projectSummary.js'
 import { writeReportDescription } from '../domain/reportDescriptions.js'
@@ -280,7 +281,45 @@ export function ReportsPage() {
     cr: row.percentage,
     remark: row.remark,
   })), [scopedSummaryRows])
-  const visibleSummaryRows = useMemo(() => createVisibleReportSummaryRows(reportFilterRows, summaryFilters, summarySort), [reportFilterRows, summaryFilters, summarySort])
+  const reportSnapshotScope = `${project?.id ?? ''}:${sheetId}`
+  const [reportSnapshot, setReportSnapshot] = useState(() => ({
+    scope: reportSnapshotScope,
+    knownIds: reportFilterRows.map((row) => row.id),
+    ids: hasActiveFilters(summaryFilters)
+      ? reportVisibleRowIds(reportFilterRows, summaryFilters, summarySort)
+      : null,
+  }))
+  if (reportSnapshot.scope !== reportSnapshotScope) {
+    setReportSnapshot({
+      scope: reportSnapshotScope,
+      knownIds: reportFilterRows.map((row) => row.id),
+      ids: hasActiveFilters(summaryFilters)
+        ? reportVisibleRowIds(reportFilterRows, summaryFilters, summarySort)
+        : null,
+    })
+  }
+  const currentSummaryIds = reportFilterRows.map((row) => row.id)
+  const currentSummaryIdSet = new Set(currentSummaryIds)
+  const filteredSummaryIds = reportSnapshot.scope === reportSnapshotScope ? reportSnapshot.ids : null
+  if (filteredSummaryIds !== null && reportSnapshot.scope === reportSnapshotScope
+    && (currentSummaryIds.length !== reportSnapshot.knownIds.length || reportSnapshot.knownIds.some((id) => !currentSummaryIdSet.has(id)))) {
+    const reconciled = reconcileNewVisibleIds({
+      rows: reportFilterRows,
+      knownIds: reportSnapshot.knownIds,
+      visibleIds: filteredSummaryIds,
+      filters: summaryFilters,
+      sort: summarySort,
+    })
+    setReportSnapshot({ scope: reportSnapshotScope, ...reconciled })
+  }
+  const setFilteredSummaryIds = (ids) => setReportSnapshot((current) => ({
+    scope: reportSnapshotScope,
+    knownIds: currentSummaryIds,
+    ids: typeof ids === 'function' ? ids(current.scope === reportSnapshotScope ? current.ids : null) : ids,
+  }))
+  const visibleSummaryRows = useMemo(() => filteredSummaryIds === null
+    ? createVisibleReportSummaryRows(reportFilterRows, summaryFilters, summarySort)
+    : resolveVisibleRows(reportFilterRows, filteredSummaryIds), [reportFilterRows, summaryFilters, summarySort, filteredSummaryIds])
   const detailRows = useMemo(() => createReportDetailRows(sheets, unassignedItems, sheetId), [sheets, unassignedItems, sheetId])
   const visibleSummaryRowsRef = useRef(visibleSummaryRows)
   useLayoutEffect(() => { visibleSummaryRowsRef.current = visibleSummaryRows }, [visibleSummaryRows])
@@ -372,7 +411,30 @@ export function ReportsPage() {
     onPaste: (event) => void handleReportPaste(event, rowIndex, columnIndex, row.id),
     onKeyDown: (event) => {
       if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"]')) return
-      if (event.key === 'Enter' || event.key === 'F2') return
+      if (event.ctrlKey && event.shiftKey && event.key === 'ArrowDown') {
+        const column = reportPlannerColumns[columnIndex]
+        const lastRow = visibleSummaryRows.at(-1)
+        if (!column || !lastRow) return
+        event.preventDefault()
+        const keepsColumnSelection = reportRange?.extent.rowId === row.id
+          && reportRange.extent.columnKey === column.key
+          && reportRange.anchor.columnKey === column.key
+          && summaryRowIndexById.has(reportRange.anchor.rowId)
+        const anchor = keepsColumnSelection ? reportRange.anchor : { rowId: row.id, columnKey: column.key }
+        const extent = { rowId: lastRow.id, columnKey: column.key }
+        setActiveReportCell(extent)
+        setReportRange({ anchor, extent })
+        reportCellRefs.current.get(`${lastRow.id}:${column.key}`)?.focus()
+        return
+      }
+      if (event.key === 'Enter' || event.key === 'F2') {
+        const key = summaryColumns[physicalColumn]?.key
+        if (REPORT_EDITABLE_KEYS.has(key)) {
+          event.preventDefault()
+          void startReportCellEdit(row, rowIndex, physicalColumn)
+        }
+        return
+      }
       if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return
       event.preventDefault()
       const deltaRow = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0
@@ -413,6 +475,23 @@ export function ReportsPage() {
       if (!reportSelectingRef.current) { event.currentTarget.focus(); selectDetailCell(record.id, columnIndex, event) }
     },
     onKeyDown: (event) => {
+      if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"]')) return
+      if (event.ctrlKey && event.shiftKey && event.key === 'ArrowDown') {
+        const column = visibleDetailColumns[columnIndex]
+        const lastRow = detailRows.at(-1)
+        if (!column || !lastRow) return
+        event.preventDefault()
+        const keepsColumnSelection = detailRange?.extent.rowId === record.id
+          && detailRange.extent.columnKey === column.key
+          && detailRange.anchor.columnKey === column.key
+          && detailRowIndexById.has(detailRange.anchor.rowId)
+        const anchor = keepsColumnSelection ? detailRange.anchor : { rowId: record.id, columnKey: column.key }
+        const extent = { rowId: lastRow.id, columnKey: column.key }
+        setDetailActiveCell(extent)
+        setDetailRange({ anchor, extent })
+        document.querySelector(`[data-detail-row-id="${CSS.escape(lastRow.id)}"] [data-detail-column="${CSS.escape(column.key)}"]`)?.focus()
+        return
+      }
       if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return
       event.preventDefault()
       const nextRow = rowIndex + (event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0)
@@ -467,7 +546,7 @@ export function ReportsPage() {
     }
     const currentRows = createProjectSummaryRows(latest.sheets, latest.project.unassignedItems ?? [])
     const filterRows = currentRows.map((row) => ({ ...row, resource: row.sheet, rate: row.unitCost, override: row.totalCost, cr: row.percentage }))
-    const ids = reportVisibleRowIds(filterRows, summaryFilters, summarySort)
+    const ids = filteredSummaryIds ?? reportVisibleRowIds(filterRows, summaryFilters, summarySort)
     const visible = ids.map((id) => filterRows.find((row) => row.id === id)).filter(Boolean).filter((row) => sheetId === 'all' || row.sheetId === sheetId)
     if (anchorRowId) {
       startRow = visible.findIndex((row) => row.id === anchorRowId)
@@ -546,7 +625,7 @@ export function ReportsPage() {
         if (advance) {
           const latest = useWorkspaceStore.getState(), latestRows = createProjectSummaryRows(latest.sheets, latest.project?.unassignedItems ?? [])
           const latestFilterRows = latestRows.map((row) => ({ ...row, resource: row.sheet, rate: row.unitCost, override: row.totalCost, cr: row.percentage }))
-          const latestIds = reportVisibleRowIds(latestFilterRows, summaryFilters, summarySort)
+           const latestIds = filteredSummaryIds ?? reportVisibleRowIds(latestFilterRows, summaryFilters, summarySort)
           const latestVisible = latestIds.map((id) => latestFilterRows.find((row) => row.id === id)).filter(Boolean).filter((row) => sheetId === 'all' || row.sheetId === sheetId)
           const currentIndex = latestVisible.findIndex((row) => row.id === edit.rowId)
           const nextColumn = reportPlannerColumns.findIndex((column, index) => index > edit.columnIndex && REPORT_EDITABLE_KEYS.has(column.key))
@@ -712,7 +791,7 @@ export function ReportsPage() {
   const number = (value, decimals = preferences?.costDecimals) => formatNumber(value, { decimals, useGrouping: preferences?.useGrouping }) || '—'
   const money = (value) => value === null || value === undefined ? '—' : `${number(value)}${preferences?.currencyLabel ? ` ${preferences.currencyLabel}` : ''}`
   const activeFilterCount = Object.values(summaryFilters).filter((filter) => filter && (filter.search || filter.condition || filter.selected !== null)).length
-  const clearAllFilters = () => setSummaryFilters({})
+  const clearAllFilters = () => { setSummaryFilters({}); setFilteredSummaryIds(null) }
   const renderReportInputCell = (row, rowIndex, columnIndex, display, className, style) => {
     const visibleColumnIndex = visibleIndexByPhysical.get(columnIndex)
     if (visibleColumnIndex === undefined) return <td style={style}>{display}</td>
@@ -726,6 +805,7 @@ export function ReportsPage() {
       if (useWorkspaceStore.getState().project?.id !== project?.id) throw new Error('The active project changed. Reopen the Report and try again.')
       setSheetId(nextSheetId)
       setSummaryFilters({})
+      setFilteredSummaryIds(null)
       setOpenFilter(null)
       setAssignmentUi({ projectId: project?.id, selectedIds: [], destinationSheetId: '' })
     } catch (error) { notify(error.message, 'error') }
@@ -789,7 +869,7 @@ export function ReportsPage() {
     const latestScopedSummaryRows = sheetId === 'all' ? latestSummaryRows : latestSummaryRows.filter((row) => row.sheetId === sheetId)
     const latestFilterRows = latestScopedSummaryRows.map((row) => ({ ...row, resource: row.sheet, rate: row.unitCost, override: row.totalCost, cr: row.percentage }))
     const values = copiedReport === 'summary'
-      ? createVisibleReportSummaryRows(latestFilterRows, summaryFilters, summarySort).map((row) => [row.unassignedId ? '' : row.sheet, row.boqCode || 'Unassigned', row.description, row.boqQty ?? '', row.unit ?? '', row.unitCost ?? '', row.totalCost, row.percentage === null ? '' : `${row.percentage}%`, row.remark])
+      ? resolveVisibleRows(latestFilterRows, filteredSummaryIds ?? reportVisibleRowIds(latestFilterRows, summaryFilters, summarySort)).map((row) => [row.unassignedId ? '' : row.sheet, row.boqCode || 'Unassigned', row.description, row.boqQty ?? '', row.unit ?? '', row.unitCost ?? '', row.totalCost, row.percentage === null ? '' : `${row.percentage}%`, row.remark])
       : createReportDetailRows(latestSheets, latestUnassignedItems, sheetId).map(({ sheet, boqCode, row, derived }) => [sheet, boqCode, row.resource, row.cqbi ?? '', row.unit, row.cr ?? '', row.rate ?? '', derived.cost ?? '', row.override ?? '', derived.usedCost ?? '', row.boqQty ?? '', derived.totalCost ?? '', row.remark])
     const text = serializeClipboardMatrix([headers, ...values])
     setCopying(true)
@@ -948,11 +1028,11 @@ export function ReportsPage() {
           <colgroup>{summaryWidths.map((width, index) => <col key={index} style={{ width, display: hiddenSummaryColumns.includes(summaryColumns[index].key) ? 'none' : undefined }} />)}</colgroup>
           <thead><tr>{summaryColumns.map(renderSummaryHeader)}</tr></thead>
             <tbody>{visibleSummaryRows.map((row, rowIndex) => <Fragment key={row.id}><tr data-report-row-id={row.id} data-unassigned-id={row.unassignedId ?? ''} style={reportCellEdit?.rowId === row.id && reportCellEdit.rowHeight ? { height: `${reportCellEdit.rowHeight}px` } : undefined}>
-              {renderReportInputCell(row,rowIndex,0,row.sheet,'',reportCellStyle('resource',hiddenSummaryColumns))}{renderReportInputCell(row,rowIndex,1,row.boqCode,'',reportCellStyle('boqCode',hiddenSummaryColumns))}<td {...(visibleIndexByPhysical.has(2) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(2),2) : {})} className={`report-description-cell${row.unassignedId ? ' report-unassigned-cell' : ''}${visibleIndexByPhysical.has(2) && reportCellSelected(row.id,visibleIndexByPhysical.get(2)) ? ' is-range-selected' : ''}`} style={reportCellStyle('description', hiddenSummaryColumns)}>
+              {renderReportInputCell(row,rowIndex,0,row.sheet,'',reportCellStyle('resource',hiddenSummaryColumns))}{renderReportInputCell(row,rowIndex,1,row.boqCode,'',reportCellStyle('boqCode',hiddenSummaryColumns))}<td {...(visibleIndexByPhysical.has(2) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(2),2) : {})} className={`report-description-cell${row.unassignedId ? ' report-unassigned-cell' : ''}${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'description' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(2) && reportCellSelected(row.id,visibleIndexByPhysical.get(2)) ? ' is-range-selected' : ''}`} style={reportCellStyle('description', hiddenSummaryColumns)}>
               {reportCellEdit?.rowId === row.id && reportCellEdit.columnIndex === visibleIndexByPhysical.get(2)
                   ? <textarea ref={reportCellEditorRef} className="report-cell-editor" autoFocus aria-label={`Description for ${row.boqCode || 'unassigned item'} on ${row.sheet}`} aria-invalid={Boolean(reportCellError)} value={reportCellEdit.value} onChange={(event) => { setReportCellEdit((current) => ({...current,value:event.target.value})); setReportCellError('') }} onBlur={() => void commitReportCellEdit(false)} onKeyDown={(event) => { if(event.key==='Escape'){event.preventDefault();cancelReportCellEdit()} else if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void commitReportCellEdit(false)} else if(event.key==='Tab'){event.preventDefault();void commitReportCellEdit(true)} }} />
                     : <span className={`report-remark-display${row.description ? '' : ' is-empty'}`}><span>{row.description || 'Add a description…'}</span></span>}{reportCellEdit?.rowId === row.id && reportCellEdit.key === 'description' && reportCellError && <small className="report-cell-error" role="alert">{reportCellError}</small>}
-              </td>{renderReportInputCell(row,rowIndex,3,row.boqQty === null ? '' : number(row.boqQty, preferences?.quantityDecimals),'report-number-cell',reportCellStyle('boqQty',hiddenSummaryColumns))}{renderReportInputCell(row,rowIndex,4,row.unit,'',reportCellStyle('unit',hiddenSummaryColumns))}<td {...(visibleIndexByPhysical.has(5) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(5),5) : {})} className="report-number-cell" style={reportCellStyle('rate', hiddenSummaryColumns)}>{money(row.unitCost)}</td><td {...(visibleIndexByPhysical.has(6) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(6),6) : {})} className="report-number-cell" style={reportCellStyle('override', hiddenSummaryColumns)}>{money(row.totalCost)}</td><td {...(visibleIndexByPhysical.has(7) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(7),7) : {})} className="report-number-cell" style={reportCellStyle('cr', hiddenSummaryColumns)}>{row.percentage === null ? '—' : `${number(row.percentage, 2)}%`}</td><td {...(visibleIndexByPhysical.has(8) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(8),8) : {})} className={`report-remark-cell${row.unassignedId ? ' report-unassigned-cell' : ''}${visibleIndexByPhysical.has(8) && reportCellSelected(row.id,visibleIndexByPhysical.get(8)) ? ' is-range-selected' : ''}`} style={reportCellStyle('remark', hiddenSummaryColumns)}>
+              </td>{renderReportInputCell(row,rowIndex,3,row.boqQty === null ? '' : number(row.boqQty, preferences?.quantityDecimals),'report-number-cell',reportCellStyle('boqQty',hiddenSummaryColumns))}{renderReportInputCell(row,rowIndex,4,row.unit,'',reportCellStyle('unit',hiddenSummaryColumns))}<td {...(visibleIndexByPhysical.has(5) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(5),5) : {})} className={`report-number-cell${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'rate' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(5) && reportCellSelected(row.id,visibleIndexByPhysical.get(5)) ? ' is-range-selected' : ''}`} style={reportCellStyle('rate', hiddenSummaryColumns)}>{money(row.unitCost)}</td><td {...(visibleIndexByPhysical.has(6) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(6),6) : {})} className={`report-number-cell${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'override' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(6) && reportCellSelected(row.id,visibleIndexByPhysical.get(6)) ? ' is-range-selected' : ''}`} style={reportCellStyle('override', hiddenSummaryColumns)}>{money(row.totalCost)}</td><td {...(visibleIndexByPhysical.has(7) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(7),7) : {})} className={`report-number-cell${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'cr' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(7) && reportCellSelected(row.id,visibleIndexByPhysical.get(7)) ? ' is-range-selected' : ''}`} style={reportCellStyle('cr', hiddenSummaryColumns)}>{row.percentage === null ? '—' : `${number(row.percentage, 2)}%`}</td><td {...(visibleIndexByPhysical.has(8) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(8),8) : {})} className={`report-remark-cell${row.unassignedId ? ' report-unassigned-cell' : ''}${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'remark' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(8) && reportCellSelected(row.id,visibleIndexByPhysical.get(8)) ? ' is-range-selected' : ''}`} style={reportCellStyle('remark', hiddenSummaryColumns)}>
                {reportCellEdit?.rowId === row.id && reportCellEdit.columnIndex === visibleIndexByPhysical.get(8)
                     ? <textarea ref={reportCellEditorRef} className="report-cell-editor" autoFocus aria-label={`Reports Remark for ${row.boqCode || 'unassigned item'} on ${row.sheet}`} aria-invalid={Boolean(reportCellError)} value={reportCellEdit.value} onChange={(event) => { setReportCellEdit((current) => ({...current,value:event.target.value})); setReportCellError('') }} onBlur={() => void commitReportCellEdit(false)} onKeyDown={(event) => {if(event.key==='Escape'){event.preventDefault();cancelReportCellEdit()}else if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void commitReportCellEdit(false)}else if(event.key==='Tab'){event.preventDefault();void commitReportCellEdit(true)}}} />
                    : <span className={`report-remark-display${row.remark ? '' : ' is-empty'}`}>
@@ -969,9 +1049,9 @@ export function ReportsPage() {
           currentFilter={summaryFilters[openFilter] ?? { ...DEFAULT_FILTER }}
            sortDirection={summarySort?.key === openFilter ? summarySort.direction : null}
           hasSort={Boolean(summarySort)}
-           onApply={async (next) => { if (!await saveDraftRef.current()) return; setSummaryFilters((current) => ({ ...current, [openFilter]: next })); setOpenFilter(null) }}
-           onClear={async () => { if (!await saveDraftRef.current()) return; setSummaryFilters((current) => ({ ...current, [openFilter]: { ...DEFAULT_FILTER } })); setOpenFilter(null) }}
-            onSort={async (direction) => { if (!await saveDraftRef.current()) return; setSummarySort(direction ? { key: openFilter, direction } : null); setOpenFilter(null) }}
+           onApply={async (next) => { if (!await saveDraftRef.current()) return; const nextFilters = { ...summaryFilters, [openFilter]: next }; setSummaryFilters(nextFilters); setFilteredSummaryIds(Object.values(nextFilters).some((filter) => filter && (filter.search || filter.condition || filter.selected !== null)) ? reportVisibleRowIds(reportFilterRows, nextFilters, summarySort) : null); setOpenFilter(null) }}
+           onClear={async () => { if (!await saveDraftRef.current()) return; const nextFilters = { ...summaryFilters, [openFilter]: { ...DEFAULT_FILTER } }; setSummaryFilters(nextFilters); setFilteredSummaryIds(Object.values(nextFilters).some((filter) => filter && (filter.search || filter.condition || filter.selected !== null)) ? reportVisibleRowIds(reportFilterRows, nextFilters, summarySort) : null); setOpenFilter(null) }}
+            onSort={async (direction) => { if (!await saveDraftRef.current()) return; const nextSort = direction ? { key: openFilter, direction } : null; setSummarySort(nextSort); if (filteredSummaryIds !== null) { const rowsById = new Map(reportFilterRows.map((row) => [row.id, row])); const candidate = reportVisibleRowIds(reportFilterRows, {}, nextSort); const order = new Map(candidate.map((id, index) => [id, index])); setFilteredSummaryIds((ids) => ids.filter((id) => rowsById.has(id)).sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0))) } setOpenFilter(null) }}
           onClose={() => setOpenFilter(null)}
           triggerElement={filterTrigger}
         />}

@@ -45,6 +45,19 @@ test('detects stale snapshots when affected rows or quantities change', () => {
   assert.equal(areScenarioRowsCurrent(added, preview.expectedRows, [key]), false)
 })
 
+test('previews and validates unassigned rows as project costs without counting them as worksheets', () => {
+  const items = [{ id: 'u1', rows: [makeRow('unassigned', { rate: 100, cqbi: 1, cr: 1, boqQty: 10 })] }]
+  const key = getProjectResourceKey('Concrete', 'm³')
+  const preview = buildResourceScenarioPreview([], { [key]: '120' }, items)
+  assert.equal(preview.currentKnownCost, 1000)
+  assert.equal(preview.projectedKnownCost, 1200)
+  assert.equal(preview.items[0].rowCount, 1)
+  assert.equal(preview.items[0].unassignedRowCount, 1)
+  assert.deepEqual(preview.items[0].sheetIds, [])
+  assert.equal(areScenarioRowsCurrent([], preview.expectedRows, [key], items), true)
+  assert.equal(areScenarioRowsCurrent([], preview.expectedRows, [key], []), false)
+})
+
 test('reports invalid, blank and missing-resource scenario rates', () => {
   const key = getProjectResourceKey('Concrete', 'm³')
   const preview = buildResourceScenarioPreview([makeSheet('s', [makeRow('a')])], { [key]: '2/0', blank: '', missing: '10' })

@@ -14,6 +14,7 @@ import { updateWorksheetRowRate } from '../../domain/worksheetRates.js'
 import { isImageTargetCurrent, prepareImageAttachment, normalizeAttachmentCode } from '../../domain/imageAttachments.js'
 import { getInsertionValuesFromRow, getProjectionValue, projectVisibleRowIds } from '../../domain/projection.js'
 import { FilterMenu } from '../filtering/FilterMenu.jsx'
+import { reconcileHistoryVisibleIds, sortVisibleRowIds } from '../filtering/visibleRowSnapshot.js'
 import { useWorkspaceStore } from '../../stores/workspaceStore.js'
 import { useUiStore } from '../../stores/uiStore.js'
 import { notify } from '../../stores/uiStore.js'
@@ -48,9 +49,11 @@ function activeFilter(filter = {}) {
   return Boolean(filter.search || filter.condition || filter.selected !== null)
 }
 
-export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, onRequestReportRemark, showImages = true, onAddFirstRow, onImportExcel, importExcelDisabled = false, importExcelDisabledReason = '', onUploadBoq, uploadBoqDisabled = false, uploadBoqDisabledReason = '' }) {
+export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjection, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, onRequestReportRemark, showImages = true, onAddFirstRow, onImportExcel, importExcelDisabled = false, importExcelDisabledReason = '', onUploadBoq, uploadBoqDisabled = false, uploadBoqDisabledReason = '' }) {
   const preferences=useUiStore((state)=>state.preferences)
-  const projectId = useWorkspaceStore((state) => state.project?.id)
+  const project = useWorkspaceStore((state) => state.project)
+  const projectId = project?.id
+  const projectReadOnly = project?.costRevisionState === 'released'
   const positionKey = projectId ? gridPositionKey(projectId, sheet.id) : null
   const mountedPositionKeyRef = useRef(positionKey)
   const positionUrlRef = useRef(typeof window === 'undefined' ? '' : window.location.href)
@@ -110,9 +113,51 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
   const [imageDeleteTarget, setImageDeleteTarget] = useState(null)
   const imageFileInputRef = useRef(null)
   const pendingImageCodeRef = useRef('')
-  const mutateSheet = useWorkspaceStore((state) => state.mutateSheet)
-  const undoSheet = useWorkspaceStore((state) => state.undoSheet)
-  const redoSheet = useWorkspaceStore((state) => state.redoSheet)
+  const storeMutateSheet = useWorkspaceStore((state) => state.mutateSheet)
+  const storeUpdateSheetView = useWorkspaceStore((state) => state.updateSheetView)
+  const storeUndoSheet = useWorkspaceStore((state) => state.undoSheet)
+  const storeRedoSheet = useWorkspaceStore((state) => state.redoSheet)
+  const mutateSheet = useCallback((...args) => {
+    if (projectReadOnly) { notify('This project is released. Start a new revision before editing costs.', 'warning'); return false }
+    return storeMutateSheet(...args)
+  }, [projectReadOnly, storeMutateSheet])
+  const undoSheet = useCallback((...args) => {
+    if (projectReadOnly) return false
+    const before = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)?.data.rows ?? []
+    const result = storeUndoSheet(...args)
+    if (result === 'blocked') notify('This grouped rate change cannot be undone safely because another affected worksheet has changed. Save or reconcile the worksheets first.', 'warning')
+    if (result === 'applied') reconcileHistoryProjection(before)
+    return result
+  }, [projectReadOnly, storeUndoSheet, sheet.id])
+  const redoSheet = useCallback((...args) => {
+    if (projectReadOnly) return false
+    const before = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)?.data.rows ?? []
+    const result = storeRedoSheet(...args)
+    if (result === 'blocked') notify('This grouped rate change cannot be redone safely because another affected worksheet has changed. Save or reconcile the worksheets first.', 'warning')
+    if (result === 'applied') reconcileHistoryProjection(before)
+    return result
+  }, [projectReadOnly, storeRedoSheet, sheet.id])
+
+  function reconcileHistoryProjection(beforeRows) {
+    if (!capturedVisibleIds || !onFilterProjection) return
+    const latestRows = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)?.data.rows ?? []
+    const rowsById = new Map(latestRows.map((row) => [row.id, row]))
+    const beforeById = new Map(beforeRows.map((row) => [row.id, row]))
+    const affectedIds = new Set([...beforeById.keys(), ...rowsById.keys()])
+    for (const id of [...affectedIds]) {
+      if (JSON.stringify(beforeById.get(id)) === JSON.stringify(rowsById.get(id))) affectedIds.delete(id)
+    }
+    const filters = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)?.data.filters ?? {}
+    const sort = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)?.data.sort ?? null
+    onFilterProjection(reconcileHistoryVisibleIds({
+      rows: latestRows,
+      visibleIds: capturedVisibleIds,
+      affectedIds,
+      filters,
+      sort,
+      getValue: (row) => getProjectionValue(row, COLUMN_DEFINITIONS[sort?.col]?.key),
+    }))
+  }
 
   useEffect(() => {
     resourceShortcutMountedRef.current = true
@@ -214,10 +259,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
       size: resizePreview?.index === column.index ? resizePreview.width : sheet.data.columnWidths[column.index],
     })), [visibleColumnDefinitions, sheet.data.columnWidths, resizePreview])
   const filters = sheet.data.filters
-  const visibleIds = useMemo(
-    () => projectVisibleRowIds(sheet.data.rows, filters, sheet.data.sort),
-    [sheet.data.rows, filters, sheet.data.sort],
-  )
+  const visibleIds = capturedVisibleIds ?? projectVisibleRowIds(sheet.data.rows, filters, sheet.data.sort)
   const rowsById = useMemo(() => new Map(sheet.data.rows.map((row) => [row.id, row])), [sheet.data.rows])
   const boqItemCostSummaries = useMemo(() => summarizeBoqItemCosts(sheet.data.rows), [sheet.data.rows])
   const firstCqbiByCode = useMemo(() => firstCqbiByBoqCode(sheet.data.rows), [sheet.data.rows])
@@ -1062,6 +1104,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
   }, [selectedRowIds.length, selectionBounds, rowModel, columns, sheet.data.sort, sheet.data.rows.length, filters, mutateSheet, sheet.id, active, rowsById, attachImageFile])
 
   const startEdit = useCallback((mode = 'existing', initial = '', targetCell = active) => {
+    if (projectReadOnly) return
     if (!targetCell) return
     const column = columns.find((item) => item.key === targetCell.columnKey)
     if (!column?.editable) return
@@ -1069,7 +1112,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
     if (!row) return
     setEditor({ cell: targetCell, mode, text: mode === 'replace' ? initial : editCellText(row, column.key), caretAtEnd: mode === 'append' })
     setError('')
-  }, [active, columns, rowsById])
+  }, [active, columns, rowsById, projectReadOnly])
 
   const commit = useCallback((move = 0, tab = false, columnDelta = 0, allowReadOnlyTarget = false) => {
     if (!editor) return true
@@ -1265,13 +1308,20 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
   }
 
   const applyFilter = useCallback((columnKey, nextFilter) => {
-    mutateSheet(sheet.id, (draft) => { draft.filters[columnKey] = nextFilter })
-  }, [mutateSheet, sheet.id])
+    try {
+      const nextFilters = { ...filters, [columnKey]: nextFilter }
+      const result = storeUpdateSheetView(sheet.id, (draft) => { draft.filters[columnKey] = nextFilter })
+      if (result === false) return
+      onFilterProjection?.(projectVisibleRowIds(sheet.data.rows, nextFilters, sheet.data.sort), nextFilters)
+    } catch (reason) { notify(reason.message, 'error') }
+  }, [storeUpdateSheetView, sheet.id, filters, onFilterProjection, sheet.data.rows, sheet.data.sort])
 
   const setSort = useCallback((columnIndex, direction) => {
-    mutateSheet(sheet.id, (draft) => { draft.sort = direction ? { col: columnIndex, direction } : null })
+    const nextSort = direction ? { col: columnIndex, direction } : null
+    storeUpdateSheetView(sheet.id, (draft) => { draft.sort = nextSort })
+    onFilterProjection?.(sortVisibleRowIds(sheet.data.rows, visibleIds, nextSort, (row) => getProjectionValue(row, COLUMN_DEFINITIONS[columnIndex]?.key)))
     setOpenFilterKey(null)
-  }, [mutateSheet, sheet.id])
+  }, [storeUpdateSheetView, sheet.id, onFilterProjection, sheet.data.rows, visibleIds])
 
   const setColumnWidth = useCallback((columnIndex, width) => {
     const bounded = Math.round(Math.max(COLUMN_WIDTH_MIN, Math.min(COLUMN_WIDTH_MAX, width)))
@@ -1301,7 +1351,7 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
     const insertionIndex = originalIndex < 0 ? sheet.data.rows.length : originalIndex + 1
     let clearedSort = false
     try {
-      mutateSheet(sheet.id, (draft) => {
+      const result = mutateSheet(sheet.id, (draft) => {
         draft.rows.splice(insertionIndex, 0, row)
         if (afterActive && draft.sort) { draft.sort = null; clearedSort = true }
         if (hasActiveFilters) {
@@ -1309,12 +1359,17 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
           if (!visible.includes(row.id)) throw new Error('The new row would not match the active filters, so it was not added.')
         }
       })
+      if (result === false) return
+      if (hasActiveFilters) {
+        const latestSheet = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)
+        onFilterProjection?.(sortVisibleRowIds(latestSheet?.data.rows ?? [...sheet.data.rows, row], [...visibleIds, row.id], latestSheet?.data.sort ?? null, (item) => getProjectionValue(item, COLUMN_DEFINITIONS[(latestSheet?.data.sort ?? sheet.data.sort)?.col]?.key)))
+      }
       if (clearedSort) notify('Sorting was cleared so the row stays directly below the active row.', 'warning')
       setFocusAfterInsertId(row.id)
     } catch (reason) {
       notify(reason.message, 'error')
     }
-  }, [sheet.data.rows, sheet.data.filters, sheet.id, active, rowModel, filters, mutateSheet])
+  }, [sheet.data.rows, sheet.data.sort, sheet.id, active, rowModel, filters, mutateSheet, onFilterProjection, visibleIds])
 
   const insertAboveActiveRow = useCallback(() => {
     if (!active) { notify('Select a worksheet row before inserting above it.', 'warning'); return }
@@ -1335,17 +1390,22 @@ export function CostGrid({ sheet, showHistoryControls = true, actionsRef, onSele
     if (originalIndex < 0) { notify('The selected row is no longer available.', 'warning'); return }
     let clearedSort = false
     try {
-      mutateSheet(sheet.id, (draft) => {
+      const result = mutateSheet(sheet.id, (draft) => {
         draft.rows.splice(originalIndex, 0, row)
         if (draft.sort) { draft.sort = null; clearedSort = true }
         if (hasActiveFilters && !projectVisibleRowIds(draft.rows, draft.filters, draft.sort).includes(row.id)) {
           throw new Error('The new row would not match the active filters, so it was not added.')
         }
       })
+      if (result === false) return
+      if (hasActiveFilters) {
+        const latestSheet = useWorkspaceStore.getState().sheets.find((item) => item.id === sheet.id)
+        onFilterProjection?.(sortVisibleRowIds(latestSheet?.data.rows ?? [...sheet.data.rows, row], [...visibleIds, row.id], latestSheet?.data.sort ?? null, (item) => getProjectionValue(item, COLUMN_DEFINITIONS[(latestSheet?.data.sort ?? sheet.data.sort)?.col]?.key)))
+      }
       if (clearedSort) notify('Sorting was cleared so the new row appears above the selected row.', 'warning')
       setFocusAfterInsertId(row.id)
     } catch (reason) { notify(reason.message, 'error') }
-  }, [sheet.data.rows, sheet.data.filters, sheet.id, active, rowModel, filters, mutateSheet])
+  }, [sheet.data.rows, sheet.data.sort, sheet.id, active, rowModel, filters, mutateSheet, onFilterProjection, visibleIds])
 
   const deleteActiveRow = useCallback(() => {
     const idsToDelete = selectedRowIds.length ? selectedRowIds : active ? [active.rowId] : []

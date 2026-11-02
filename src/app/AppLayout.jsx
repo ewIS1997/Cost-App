@@ -3,7 +3,7 @@ import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { readSettings, writeSettings } from '../database/repositories.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
 import { notify, useUiStore } from '../stores/uiStore.js'
-import { projectRoutePath } from '../domain/projectRoutes.js'
+import { getProjectRouteSlug, projectRoutePath } from '../domain/projectRoutes.js'
 import { resolveDarkTheme } from '../domain/theme.js'
 
 const links = [
@@ -14,8 +14,10 @@ const links = [
 export function AppLayout({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|upload-boq|original-boq|resources|summary|reports|rfi)$/.test(location.pathname)
   const { project, saveStatus, retryFailedSaves } = useWorkspaceStore()
+  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|upload-boq|original-boq|resources|summary|reports|rfi|revisions)$/.test(location.pathname)
+  const routeProjectSegment = projectRouteActive ? location.pathname.split('/')[2] : null
+  const workspaceMatchesRoute = Boolean(project && (routeProjectSegment === project.id || routeProjectSegment === getProjectRouteSlug(project)))
   const preferences=useUiStore((state)=>state.preferences)
   const fontFamily=preferences?.fontFamily??'inter'
   const [settings, setSettings] = useState(null)
@@ -86,9 +88,11 @@ export function AppLayout({ children }) {
           <NavLink to={projectRoutePath(project, 'summary')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Summary</NavLink>
           <NavLink to={projectRoutePath(project, 'reports')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Reports</NavLink>
           <NavLink to={projectRoutePath(project, 'rfi')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>RFIs</NavLink>
+          <NavLink to={projectRoutePath(project, 'revisions')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Revisions</NavLink>
           {location.pathname.endsWith('/original-boq') && <NavLink to={projectRoutePath(project, 'original-boq')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Original BOQ</NavLink>}
         </nav>}
-        <span className="topbar-label">{project ? project.name : 'PROJECT WORKSPACE'}</span>
+        <span className="topbar-label">{workspaceMatchesRoute ? project.name : 'PROJECT WORKSPACE'}</span>
+        {projectRouteActive && workspaceMatchesRoute && <span className="current-revision-indicator" role="status">Current Revision: Rev. {project.projectRevisionNumber ?? 0}</span>}
         <span className={`connection-state${saveStatus === 'Save failed' ? ' is-error' : ''}`} role="status" aria-live="polite"><i /> {project ? saveStatus : 'Local workspace'}{project&&saveStatus==='Save failed'&&<button type="button" onClick={()=>retryFailedSaves().catch((error)=>notify(`Retry failed: ${error.message}`,'error'))}>Retry</button>}</span>
       </header>
       <main className="main-area" id="main-content" tabIndex={-1}>

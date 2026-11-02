@@ -32,7 +32,9 @@ function getStatusClass(item) {
 
 function getItemDetails(item) {
   const details = [...new Set([item.reason, ...(item.exportIssues ?? []), ...(item.overwriteWarnings ?? [])].filter(Boolean))]
-  return details.length ? details.join(' ') : item.exportStatus === 'ready' ? 'Mapped values will be updated.' : 'This item will remain unchanged in the downloaded workbook.'
+  const remarkOnly = item.exportStatus === 'remark-only' || item.remarkReady
+  const summary = item.exportStatus === 'ready' ? 'Mapped prices and any saved Report remark will be updated.' : remarkOnly ? 'Only the saved Report remark will be updated; original Rate and Amount remain unchanged.' : 'This item will remain unchanged in the downloaded workbook.'
+  return [summary, ...details].join(' ')
 }
 
 function OverwriteWarning({ warnings }) {
@@ -87,12 +89,13 @@ export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
   const reviewRange = getExportReviewRange(reviewPage, PREVIEW_LIMIT, filteredEntries.length)
   const reviewEntries = filteredEntries.slice((reviewPage - 1) * PREVIEW_LIMIT, reviewPage * PREVIEW_LIMIT)
   const readyCount = safePlan?.readyCount ?? 0
-  const unpricedCount = entries.filter((item) => item.exportStatus === 'unpriced').length
-  const outcome = safePlan ? getExportOutcome(readyCount, total) : null
-  const canDownload = Boolean(snapshot && safePlan?.readyCount > 0 && !busy && !loading)
+  const remarkCount = safePlan?.remarkCount ?? 0
+  const unpricedCount = entries.filter((item) => item.status === 'unpriced').length
+  const outcome = safePlan ? getExportOutcome(readyCount, total, safePlan.remarkOnlyCount ?? 0) : null
+  const canDownload = Boolean(snapshot && safePlan?.targetCount > 0 && !busy && !loading)
 
   async function download() {
-    if (!snapshot || !safePlan?.readyCount || busy) return
+    if (!snapshot || !safePlan?.targetCount || busy) return
     setBusy(true); setError(''); setNotice('')
     try {
       await useWorkspaceStore.getState().guardNavigation()
@@ -113,7 +116,7 @@ export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
     finally { setBusy(false) }
   }
 
-  const actionLabel = getDownloadActionLabel({ busy, loading, hasPlan: Boolean(safePlan), error, readyCount })
+  const actionLabel = getDownloadActionLabel({ busy, loading, hasPlan: Boolean(safePlan), error, readyCount, remarkCount: safePlan?.remarkOnlyCount ?? 0 })
 
   return <Modal title="Download Priced BOQ" onClose={onClose} size="wide">
     <div className="modal-body priced-boq-export">
@@ -122,7 +125,7 @@ export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
       {notice && <p className="priced-boq-notice" role="status">{notice}</p>}
 
       {safePlan && pricing && snapshot && <>
-        <section className={`priced-boq-outcome${readyCount === 0 ? ' is-empty' : ''}`} aria-labelledby="priced-boq-outcome-title">
+        <section className={`priced-boq-outcome${safePlan.targetCount === 0 ? ' is-empty' : ''}`} aria-labelledby="priced-boq-outcome-title">
           <span className="priced-boq-outcome-mark" aria-hidden="true">{readyCount > 0 ? '✓' : 'i'}</span>
           <div>
             <h3 id="priced-boq-outcome-title" aria-live="polite">{outcome.title}</h3>
@@ -131,7 +134,8 @@ export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
         </section>
 
         <section className="priced-boq-summary" aria-label="Export summary">
-          <div className="priced-boq-stat is-ready"><span>Will update</span><strong>{readyCount}</strong></div>
+          <div className="priced-boq-stat is-ready"><span>Priced updates</span><strong>{readyCount}</strong></div>
+          <div className="priced-boq-stat"><span>Remark updates</span><strong>{remarkCount}</strong></div>
           <div className="priced-boq-stat"><span>Unpriced</span><strong>{unpricedCount}</strong></div>
           <div className="priced-boq-stat is-blocked"><span>Conflicts</span><strong>{safePlan.conflictCount}</strong></div>
           <div className="priced-boq-stat"><span>Missing</span><strong>{safePlan.missingReferenceCount}</strong></div>
@@ -143,11 +147,11 @@ export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
           <strong>Unmapped fields will not be changed:</strong> {safePlan.unmapped.map((field) => FIELD_LABELS[field] ?? field).join(', ')}.
         </p>}
 
-        <p className="priced-boq-assurance">Only ready items’ mapped Rate, Amount, and Remark cells are candidates for change. The saved original BOQ is not modified.</p>
+        <p className="priced-boq-assurance">Safe mapped prices are updated only for priced items. Nonempty Report remarks may also update for unpriced items; their original Rate and Amount remain unchanged. The saved original BOQ is not modified.</p>
 
         <details className="priced-boq-workbook-details">
           <summary>What happens to my workbook?</summary>
-          <p>The download is made from a copy of the original workbook. Existing formatting is retained. Only ready items’ mapped values are changed; any literal values to be replaced are listed above. Formulas are not recalculated, so cached results elsewhere may remain unchanged. Protected worksheets or unsafe or unsupported workbook structures can prevent export.</p>
+          <p>The download is made from a copy of the original workbook. Existing formatting is retained. Safe mapped prices are changed for priced items, and nonempty saved Report remarks may be written for priced or unpriced items. Unpriced Rate and Amount cells are preserved. Any literal values to be replaced are listed above. Formulas are not recalculated, so cached results elsewhere may remain unchanged. Protected worksheets or unsafe or unsupported workbook structures can prevent export.</p>
         </details>
 
         <details className="priced-boq-pricing-details">

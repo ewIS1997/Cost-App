@@ -9,7 +9,7 @@ import { createBlankRow, createId, createProjectRecord, createSheetRecord } from
 import { executeResourceReplacement } from '../features/cost-grid/executeResourceReplacement.js'
 import { DATABASE_NAME } from '../domain/constants.js'
 import { commitOriginalBoqImport, isProjectPristineForBoqImport, isSheetPristineForBoqImport } from './boqRepository.js'
-import { clearLearnedRemarkWords, createProjectWithFirstSheet, createSheetRowDeletionIntent, deleteAllLocalData, deleteProject, duplicateProject, duplicateSheet, exportAllProjectsSnapshot, exportProjectSnapshot, importProjectAsNew, listLearnedRemarkWords, replaceAllProjects, saveReportTableChanges, saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp } from './repositories.js'
+import { clearLearnedRemarkWords, createNextProjectRevision, createProjectWithFirstSheet, createSheetRowDeletionIntent, deleteAllLocalData, deleteProject, duplicateProject, duplicateSheet, exportAllProjectsSnapshot, exportProjectSnapshot, importProjectAsNew, listLearnedRemarkWords, replaceAllProjects, saveReportTableChanges, saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp, selectProjectRevision } from './repositories.js'
 import { validateAllProjectsBackup } from '../domain/validation.js'
 import { migrateBackup } from './migrations.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
@@ -554,6 +554,23 @@ test('original BOQ import requires only its target worksheet to be empty', async
   }
 })
 
+test('Original BOQ commit rejects a revision that is no longer selected in its project family', async () => {
+  const value = await fixture()
+  const newer = await createNextProjectRevision(value.project.id)
+  await selectProjectRevision(value.project.revisionFamilyId ?? value.project.id, value.project.id)
+  const target = newer.sheets[0]
+  const sourceId = 'stale-revision-source'
+  const candidateSheet = { ...target, data: { ...target.data, rows: [{ ...createBlankRow(), sourceItemId: sourceId, boqCode: 'A', boqQty: 1 }] } }
+  const metadata = { ...value.metadata, projectId: newer.project.id, references: [{ ...value.metadata.references[0], sourceItemId: sourceId, workbookId: value.metadata.workbookId }] }
+  await assert.rejects(commitOriginalBoqImport({ projectId: newer.project.id, expectedSheetId: target.id,
+    expectedProjectUpdatedAt: newer.project.updatedAt, expectedSheetUpdatedAt: target.updatedAt,
+    candidateSheet, metadata, blob: value.blob }), /no longer the selected project revision/i)
+  assert.deepEqual((await database.sheets.get(target.id)).data.rows, [])
+  assert.equal(await database.boqSheetWorkbooks.get(target.id), undefined)
+  assert.equal(await database.boqWorkbookBlobs.get(value.metadata.workbookId), undefined)
+  await database.close(); await database.delete()
+})
+
 test('invalid v8 all-project backup is rejected before replacing linked workbook data', async () => {
   const value = await realXlsxFixture()
   await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
@@ -606,7 +623,7 @@ test('project and all-data deletion clean only the requested workbook ownership'
   await database.close(); await database.delete()
 })
 
-test('real v14 IndexedDB fixture upgrades to v17 without changing existing project data', async () => {
+test('real v14 IndexedDB fixture upgrades to v20 and marks a legacy cost baseline', async () => {
   await database.close(); await database.delete()
   const legacy = new Dexie(DATABASE_NAME)
   legacy.version(14).stores({
@@ -631,7 +648,7 @@ test('real v14 IndexedDB fixture upgrades to v17 without changing existing proje
     await legacy.sheets.add(sheet)
     await legacy.close()
     await database.open()
-    assert.deepEqual(await database.projects.get(project.id), project)
+    assert.deepEqual(await database.projects.get(project.id), { ...project, costRevisionState: 'draft', latestCostRevisionNumber: null, legacyBaselinePending: true, revisionFamilyId: project.id, projectRevisionNumber: 0, sourceProjectId: null, sourceReleaseId: null })
     assert.deepEqual(await database.sheets.get(sheet.id), sheet)
     assert.equal(await database.boqSheetWorkbooks.count(), 0)
     assert.equal(await database.boqWorkbookBlobs.count(), 0)
@@ -640,6 +657,31 @@ test('real v14 IndexedDB fixture upgrades to v17 without changing existing proje
     legacy.close()
     await database.close(); await database.delete()
   }
+})
+
+test('v20 repairs v19 root workspace numbers without changing release checkpoints', async () => {
+  await database.close(); await database.delete()
+  const legacy = new Dexie(DATABASE_NAME)
+  legacy.version(19).stores({
+    projects: 'id, updatedAt, createdAt, name, revisionFamilyId, [revisionFamilyId+projectRevisionNumber]',
+    sheets: 'id, projectId, [projectId+position], updatedAt', settings: 'id', assemblies: 'id, projectId, [projectId+name]',
+    attachments: 'id, projectId, sheetId, [sheetId+boqCode], [projectId+sheetId]', attachmentBlobs: 'id, projectId, sheetId',
+    learnedRemarkPhrases: 'key, frequency, lastUsedAt', learnedRemarkWords: 'key, frequency, lastUsedAt', remarkWordHistoryMeta: 'key',
+    rfiDocuments: 'projectId, updatedAt', rfiImageBlobs: 'id, projectId', boqWorkbooks: null,
+    boqSheetWorkbooks: '&sheetId, projectId, &workbookId', boqWorkbookBlobs: '&workbookId, projectId',
+    costRevisions: '&id, projectId, [projectId+number], releasedAt', costRevisionAssets: '&id, revisionId, projectId, kind',
+  })
+  const timestamp = '2025-01-01T00:00:00.000Z'
+  const root = { ...createProjectRecord('Migrated root', 'root-sheet', false, timestamp), id: 'root', revisionFamilyId: 'root', projectRevisionNumber: 2, sourceProjectId: null, sourceReleaseId: null, costRevisionState: 'released', latestCostRevisionNumber: 1, legacyBaselinePending: false }
+  const child = { ...createProjectRecord('Old copy', 'child-sheet', false, timestamp), id: 'child', revisionFamilyId: 'root', projectRevisionNumber: 0, sourceProjectId: 'root', sourceReleaseId: 'release-0', costRevisionState: 'draft', latestCostRevisionNumber: null, legacyBaselinePending: false }
+  const release = { id: 'release-0', projectId: 'root', number: 0, releasedAt: timestamp, note: 'Immutable checkpoint' }
+  try {
+    await legacy.open(); await legacy.projects.bulkAdd([root, child]); await legacy.costRevisions.add(release); await legacy.close()
+    await database.open()
+    assert.equal((await database.projects.get('root')).projectRevisionNumber, 0)
+    assert.equal((await database.projects.get('child')).projectRevisionNumber, 1)
+    assert.deepEqual(await database.costRevisions.get(release.id), release)
+  } finally { legacy.close(); await database.close(); await database.delete() }
 })
 
 test('v15 workbook migration preserves split references, chooses a stable owner, and removes the legacy table', async () => {

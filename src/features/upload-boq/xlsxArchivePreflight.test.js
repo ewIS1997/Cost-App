@@ -93,6 +93,31 @@ test('a real small ExcelJS workbook passes preflight and remains parseable', asy
   assert.deepEqual(new Uint8Array(await parsed.originalBlob.arrayBuffer()), new Uint8Array(bytes))
 })
 
+test('an image-bearing workbook is inspected without changing its saved original bytes or formula cells', async () => {
+  const workbook = new ExcelJS.Workbook()
+  const sheet = workbook.addWorksheet('BOQ')
+  sheet.addRow(['Code', 'Description', 'Qty', 'Unit', 'Rate', 'Amount'])
+  sheet.addRow(['IMG-1', 'Illustrated item', 4, 'ea', { formula: '4*2', result: 8 }, { formula: 'C2*E2', result: 32 }])
+  const imageId = workbook.addImage({
+    base64: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lXcAAAAASUVORK5CYII=',
+    extension: 'png',
+  })
+  sheet.addImage(imageId, 'G2:G4')
+  const bytes = await workbook.xlsx.writeBuffer()
+  const parsed = await parseBoqWorkbook(mockFile(bytes))
+  assert.equal(parsed.importable, true)
+  assert.equal(parsed.workbook.getWorksheet('BOQ').getCell('A2').value, 'IMG-1')
+  assert.deepEqual(parsed.workbook.getWorksheet('BOQ').getCell('E2').value, { formula: '4*2', result: 8 })
+  assert.deepEqual(parsed.workbook.getWorksheet('BOQ').getCell('F2').value, { formula: 'C2*E2', result: 32 })
+  const plan = buildBoqImportPlan({ workbook: parsed.workbook, worksheetIndex: 0, firstRow: 2, lastRow: 2,
+    columns: { boqCode: 'A', description: 'B', boqQty: 'C', unit: 'D', rate: 'E', totalAmount: 'F', remark: null },
+    targetSheet: createSheetRecord('project', 'Sheet 1', 0) })
+  assert.equal(plan.imported, 1)
+  assert.equal(plan.rows[0].rate, null)
+  assert.equal(plan.rows[0].override, null)
+  assert.deepEqual(new Uint8Array(await parsed.originalBlob.arrayBuffer()), new Uint8Array(bytes))
+})
+
 test('declared uncompressed total over the limit is rejected before ExcelJS load', async () => {
   const max = XLSX_ARCHIVE_LIMITS.maxTotalUncompressedBytes
   const bytes = zipFixture([entry('xl/worksheets/sheet1.xml', { uncompressedSize: max + 1 })])

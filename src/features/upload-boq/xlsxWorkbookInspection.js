@@ -4,6 +4,19 @@ import { writeXlsxZip } from './xlsxZipWriter.js'
 
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const WORKBOOK_XML_PATH = 'xl/workbook.xml'
+const IMAGE_PART = /^xl\/(?:media|drawings)\//i
+
+function inspectionEntry(entry, decoder) {
+  if (/^xl\/worksheets\/[^/]+\.xml$/i.test(entry.path)) {
+    const xml = decoder.decode(entry.data)
+    return new TextEncoder().encode(xml.replace(/<(?:\w+:)?drawing\b[^>]*\/?\s*>/g, ''))
+  }
+  if (/^xl\/worksheets\/_rels\/[^/]+\.xml\.rels$/i.test(entry.path)) {
+    const xml = decoder.decode(entry.data)
+    return new TextEncoder().encode(xml.replace(/<Relationship\b(?=[^>]*\bTarget\s*=\s*(['"])[^'"]*(?:drawing|media)[^'"]*\1)[^>]*\/?\s*>/gi, ''))
+  }
+  return entry.data
+}
 
 function xmlTagEnd(xml, start) {
   let quote = ''
@@ -56,13 +69,13 @@ function stripDefinedNames(xml) {
     start = end
   }
   if (stack.length) throw new Error('Workbook XML contains unclosed tags.')
-  if (!edits.length) throw new Error('Defined-name count exceeded the limit but the workbook XML has no removable defined-names section.')
+  if (!edits.length) return xml
   let result = xml
   for (const edit of edits.reverse()) result = result.slice(0, edit.start) + result.slice(edit.end)
   return result
 }
 
-async function createInspectionCopy(bytes, archive) {
+async function createInspectionCopy(bytes, archive, { removeDrawings = false } = {}) {
   const byPath = new Map()
   for (const entry of archive.entries) {
     if (byPath.has(entry.path)) throw new Error(`Workbook contains duplicate ZIP part “${entry.path}”; safe inspection cannot continue.`)
@@ -73,10 +86,14 @@ async function createInspectionCopy(bytes, archive) {
   const sanitizedXml = new TextEncoder().encode(stripDefinedNames(workbookXml))
   const entries = []
   for (const entry of archive.entries) {
+    if (removeDrawings && IMAGE_PART.test(entry.path)) continue
     const data = entry.path === WORKBOOK_XML_PATH
       ? sanitizedXml
       : await readXlsxEntry(bytes, entry, XLSX_ARCHIVE_LIMITS.maxTotalUncompressedBytes)
-    entries.push({ path: entry.path, data })
+    const normalized = removeDrawings && entry.path !== WORKBOOK_XML_PATH
+      ? inspectionEntry({ path: entry.path, data }, decoder)
+      : data
+    entries.push({ path: entry.path, data: normalized })
   }
   const copy = writeXlsxZip(entries)
   const checked = preflightXlsxArchive(copy)
@@ -87,8 +104,9 @@ async function createInspectionCopy(bytes, archive) {
 export async function loadXlsxWorkbookForInspection(bytes) {
   const archive = preflightXlsxArchive(bytes)
   const names = await preflightXlsxDefinedNames(bytes, archive.workbookXml, XLSX_ARCHIVE_LIMITS, { allowExcess: true })
-  const inspectionBytes = names.definedNameCount > XLSX_ARCHIVE_LIMITS.maxDefinedNames
-    ? await createInspectionCopy(bytes, archive)
+  const hasDrawings = archive.entries.some((entry) => IMAGE_PART.test(entry.path))
+  const inspectionBytes = names.definedNameCount > XLSX_ARCHIVE_LIMITS.maxDefinedNames || hasDrawings
+    ? await createInspectionCopy(bytes, archive, { removeDrawings: hasDrawings })
     : bytes
   const workbook = new ExcelJS.Workbook()
   try {

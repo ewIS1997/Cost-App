@@ -171,7 +171,9 @@ export function migrateAppSettings(settings) {
 
 export function migrateBackup(value,options={}) {
   if (value?.backupType==='boq-cost-load-project') {
-    if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(value.schemaVersion)) throw new Error('Unsupported project backup type or schema version.')
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].includes(value.schemaVersion)) throw new Error('Unsupported project backup type or schema version.')
+    if (value.schemaVersion === 11) { const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (value.schemaVersion === 10) { const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
     if (value.schemaVersion === 9) { const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
     if (value.schemaVersion === 8) {
       const errors=validateProjectBackup(value); if(errors.length) throw new Error(errors.join(' '))
@@ -201,7 +203,11 @@ export function migrateBackup(value,options={}) {
     return migrated
   }
   if (value?.backupType==='boq-cost-load-all-projects') {
-    if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(value.schemaVersion)) throw new Error('Unsupported all-projects backup type or schema version.')
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].includes(value.schemaVersion)) throw new Error('Unsupported all-projects backup type or schema version.')
+    if (value.schemaVersion === 13) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (value.schemaVersion === 12) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (value.schemaVersion === 11) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
+    if (value.schemaVersion === 10) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
     if (value.schemaVersion === 9) { const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' ')); return value }
     if (value.schemaVersion === 8) {
       const errors=validateAllProjectsBackup(value); if(errors.length) throw new Error(errors.join(' '))

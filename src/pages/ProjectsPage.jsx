@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ConfirmDialog, Modal } from '../components/Modal.jsx'
-import { createDemoProject, deleteProject, duplicateProject, exportProjectSnapshot, importProjectAsNew, listProjectsWithSheetCounts, renameProject } from '../database/repositories.js'
+import { createDemoProject, deleteProject, duplicateProject, exportProjectFamilySnapshot, importProjectAsNew, importProjectFamilyAsNew, listProjectsWithSheetCounts, renameProject } from '../database/repositories.js'
 import { migrateBackup } from '../database/migrations.js'
 import { JSON_BACKUP_LIMIT } from '../domain/constants.js'
 import { createId, createProjectRecord, createSheetRecord } from '../domain/normalization.js'
@@ -37,9 +37,7 @@ export function ProjectsPage() {
   }
   const exportProject = async (project) => {
     try {
-      const snapshot = await exportProjectSnapshot(project.id)
-      if (!snapshot) throw new Error('Project no longer exists.')
-      const backup = { backupType: 'boq-cost-load-project', schemaVersion: 9, exportedAt: new Date().toISOString(), ...snapshot }
+      const backup = await exportProjectFamilySnapshot(project.selectedRevisionId ?? project.id)
       const url = URL.createObjectURL(new Blob([serializeBackupWithinLimit(backup, JSON_BACKUP_LIMIT)], { type: 'application/json' }))
       const link = document.createElement('a'); link.href = url; link.download = `${safeFilename(project.name)}.json`; link.click(); URL.revokeObjectURL(url)
       notify(`Exported ${project.name}.`)
@@ -51,7 +49,12 @@ export function ProjectsPage() {
     if (file.size > JSON_BACKUP_LIMIT) { notify(`Import rejected: files must be ${Math.floor(JSON_BACKUP_LIMIT / 1024 / 1024)} MB or smaller.`, 'error'); return }
     try {
       const parsed = JSON.parse(await file.text())
-      const migrated = migrateBackup(parsed, { projectName: filenameBase(file.name) })
+       if (parsed?.backupType === 'boq-cost-load-project-family') {
+         const imported = await importProjectFamilyAsNew(parsed)
+         await load(); notify(`Imported ${imported.project.name} and its revisions as a new project.`)
+         return
+       }
+       const migrated = migrateBackup(parsed, { projectName: filenameBase(file.name) })
       const backup = migrated.backupType ? migrated : legacyWorksheetBackup(migrated, filenameBase(file.name))
       if (backup.backupType !== 'boq-cost-load-project') throw new Error('Choose a project backup or a supported legacy worksheet/workbook file.')
       const imported = await importProjectAsNew(backup)
@@ -74,7 +77,7 @@ export function ProjectsPage() {
         <Link className="secondary-button" to="/projects/new">Create your first project</Link>
       </div>}
       {!loading && !loadError && !!projects.length && <div className="project-list">
-          {projects.map((project) => <article className="project-card" key={project.id}><div><h2>{project.name}</h2><p>{project.sheetCount} {project.sheetCount === 1 ? 'sheet' : 'sheets'} · Created {formatTime(project.createdAt)} · Updated {formatTime(project.updatedAt)}</p></div><div className="project-actions"><button className="primary-button" type="button" onClick={async()=>{try{await useWorkspaceStore.getState().guardNavigation();navigate(projectRoutePath(project))}catch(error){notify(error.message,'error')}}}>Open</button><button className="secondary-button" type="button" onClick={() => exportProject(project)}>Export</button><button className="secondary-button" type="button" onClick={() => setDialog({ type: 'rename', project })}>Rename</button><button className="secondary-button" type="button" onClick={() => setDialog({ type: 'duplicate', project })}>Duplicate</button><button className="danger-button" type="button" onClick={() => setDialog({ type: 'delete', project })}>Delete</button></div></article>)}
+          {projects.map((project) => <article className="project-card" key={project.familyId ?? project.id}><div><h2>{project.name}</h2><p>{project.revisionCount ?? 1} {(project.revisionCount ?? 1) === 1 ? 'revision' : 'revisions'} · {project.sheetCount} {project.sheetCount === 1 ? 'sheet' : 'sheets'} · Updated {formatTime(project.updatedAt)}</p></div><div className="project-actions"><button className="primary-button" type="button" onClick={async()=>{try{await useWorkspaceStore.getState().guardNavigation();navigate(projectRoutePath({ ...project, id: project.selectedRevisionId }))}catch(error){notify(error.message,'error')}}}>Open</button><Link className="secondary-button" to={projectRoutePath({ ...project, id: project.selectedRevisionId }, 'revisions')}>Revisions</Link><button className="secondary-button" type="button" onClick={() => exportProject(project)}>Export</button><button className="secondary-button" type="button" onClick={() => setDialog({ type: 'rename', project })}>Rename</button><button className="secondary-button" type="button" onClick={() => setDialog({ type: 'duplicate', project })}>Duplicate</button><button className="danger-button" type="button" onClick={() => setDialog({ type: 'delete', project })}>Delete</button></div></article>)}
       </div>}
       {(dialog?.type === 'rename' || dialog?.type === 'duplicate') && <ProjectNameDialog dialog={dialog} onClose={() => setDialog(null)} onSubmit={(name) => run(async () => {
         if (dialog.type === 'rename') {
@@ -85,7 +88,7 @@ export function ProjectsPage() {
           await duplicateProject(dialog.project.id, name.trim())
         }
       }, dialog.type === 'duplicate' ? 'Project duplicated.' : 'Project renamed.')} />}
-      {dialog?.type === 'delete' && <ConfirmDialog title="Delete project" danger confirmLabel="Delete project" onClose={() => setDialog(null)} onConfirm={() => run(async () => { await deleteProject(dialog.project.id); if (useWorkspaceStore.getState().project?.id === dialog.project.id) useWorkspaceStore.getState().clear(); navigate('/projects') }, 'Project deleted.')}>Delete <strong>{dialog.project.name}</strong>? All of its sheets will be removed from this browser.</ConfirmDialog>}
+      {dialog?.type === 'delete' && <ConfirmDialog title="Delete project" danger confirmLabel="Delete project" onClose={() => setDialog(null)} onConfirm={() => run(async () => { await useWorkspaceStore.getState().guardNavigation(); await deleteProject(dialog.project.id); if ((useWorkspaceStore.getState().project?.revisionFamilyId ?? useWorkspaceStore.getState().project?.id) === (dialog.project.familyId ?? dialog.project.id)) useWorkspaceStore.getState().clear(); navigate('/projects') }, 'Project and all revisions deleted.')}>Delete <strong>{dialog.project.name}</strong> and all {(dialog.project.revisionCount ?? 1) === 1 ? 'its revision' : `${dialog.project.revisionCount} revisions`}? All associated data will be removed from this browser.</ConfirmDialog>}
     </div>
   )
 }

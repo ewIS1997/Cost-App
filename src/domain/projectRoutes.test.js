@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canonicalProjectRoutePath, createUniqueProjectRouteSlug, findProjectByRouteSegment, getProjectRouteSlug, projectRoutePath, slugifyProjectName, validateProjectRouteIdentities } from './projectRoutes.js'
+import { canonicalProjectRoutePath, createProjectRevisionName, createUniqueProjectRouteSlug, findProjectByRouteSegment, getProjectRouteSlug, projectRoutePath, slugifyProjectName, validateProjectRouteIdentities } from './projectRoutes.js'
 
 test('project name slugs are readable and do not contain generated IDs', () => {
   assert.equal(slugifyProjectName('Riverside Community Centre — Estimate'), 'riverside-community-centre-estimate')
@@ -11,6 +11,12 @@ test('duplicate project names receive readable numeric suffixes', () => {
   const projects = [{ id: 'one', name: 'My Estimate', routeSlug: 'my-estimate' }, { id: 'two', name: 'My Estimate', routeSlug: 'my-estimate-2' }]
   assert.equal(createUniqueProjectRouteSlug('My Estimate', projects), 'my-estimate-3')
   assert.equal(createUniqueProjectRouteSlug('Another Project', projects), 'another-project')
+})
+
+test('revision project names remain within the project name limit for long names and numbers', () => {
+  const name = createProjectRevisionName('x'.repeat(100), 12345)
+  assert.ok(name.length <= 100)
+  assert.ok(name.endsWith('— Project Rev 12345'))
 })
 
 test('project route matching supports current slugs, rename aliases, and old ID URLs', () => {

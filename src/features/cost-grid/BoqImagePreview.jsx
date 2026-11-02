@@ -1,80 +1,146 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react'
-import { Modal } from '../../components/Modal.jsx'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
+import Lightbox from 'yet-another-react-lightbox'
+import Zoom from 'yet-another-react-lightbox/plugins/zoom'
+import 'yet-another-react-lightbox/styles.css'
 import { getImageAttachment } from '../../database/repositories.js'
 
-const MIN_ZOOM = 1
-const MAX_ZOOM = 4
+const PLACEHOLDER_SIZE = 1
+
+function makePlaceholder(label) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600"><rect width="800" height="600" fill="#10171c"/><text x="400" y="300" fill="#ffffff" font-family="sans-serif" font-size="24" text-anchor="middle">${label}</text></svg>`
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`
+}
+
+function makeImageSlide(item, index, src) {
+  return {
+    src,
+    alt: `Detail image ${index + 1} for ${item.boqCode}`,
+    width: Number.isFinite(item.width) && item.width > 0 ? item.width : PLACEHOLDER_SIZE,
+    height: Number.isFinite(item.height) && item.height > 0 ? item.height : PLACEHOLDER_SIZE,
+  }
+}
+
+function ZoomControls({ zoomState, isLoaded }) {
+  const unavailable = !isLoaded || zoomState.disabled
+  const atMinimum = zoomState.zoom <= zoomState.minZoom
+  const atMaximum = zoomState.zoom >= zoomState.maxZoom
+
+  return <div className="boq-lightbox-zoom-controls" aria-label="Image zoom controls">
+    <button type="button" aria-label="Zoom out" title="Zoom out" disabled={unavailable || atMinimum} onClick={zoomState.zoomOut}><ZoomOut /></button>
+    <span aria-live="polite">{Math.round(zoomState.zoom * 100)}%</span>
+    <button type="button" aria-label="Zoom in" title="Zoom in" disabled={unavailable || atMaximum} onClick={zoomState.zoomIn}><ZoomIn /></button>
+    <button type="button" aria-label="Reset zoom" title="Reset zoom" disabled={unavailable || atMinimum} onClick={() => zoomState.changeZoom(zoomState.minZoom)}><RotateCcw /></button>
+  </div>
+}
 
 export function BoqImagePreview({ attachment, attachments, onClose, onDeleteRequest }) {
-  const orderedAttachments = useMemo(() => [...attachments].sort((a, b) => a.position - b.position), [attachments])
-  const [activeId, setActiveId] = useState(attachment.id)
-  const [image, setImage] = useState(null)
-  const [zoom, setZoom] = useState(1)
-  const activeIndex = Math.max(0, orderedAttachments.findIndex((item) => item.id === activeId))
-  const activeAttachment = orderedAttachments[activeIndex] ?? attachment
+  const orderedAttachments = useMemo(
+    () => [...attachments].sort((left, right) => left.position - right.position),
+    [attachments],
+  )
+  const initialIndex = Math.max(0, orderedAttachments.findIndex((item) => item.id === attachment.id))
+  const [selection, setSelection] = useState({ attachmentId: attachment.id, index: initialIndex })
+  if (selection.attachmentId !== attachment.id) {
+    setSelection({ attachmentId: attachment.id, index: initialIndex })
+  }
+  const activeIndex = selection.index
+  const [images, setImages] = useState({})
+  const requestedIdsRef = useRef(new Set())
+  const objectUrlsRef = useRef(new Set())
+  const mountedRef = useRef(false)
+  const attachmentIds = orderedAttachments.map((item) => item.id)
+  const attachmentSignature = attachmentIds.join('|')
 
-  const selectImage = useCallback((index) => {
-    const next = orderedAttachments[index]
-    if (!next) return
-    setActiveId(next.id)
-    setZoom(1)
+  useEffect(() => {
+    mountedRef.current = true
+    const objectUrls = objectUrlsRef.current
+    const requestedIds = requestedIdsRef.current
+    return () => {
+      mountedRef.current = false
+      objectUrls.forEach((url) => URL.revokeObjectURL(url))
+      objectUrls.clear()
+      requestedIds.clear()
+    }
+  }, [])
+
+  const loadAttachment = useCallback((item) => {
+    if (requestedIdsRef.current.has(item.id)) return
+    requestedIdsRef.current.add(item.id)
+    setImages((current) => ({ ...current, [item.id]: { status: 'loading' } }))
+
+    getImageAttachment(item.id).then((record) => {
+      if (!record?.blob) {
+        if (mountedRef.current) setImages((current) => ({ ...current, [item.id]: { status: 'error' } }))
+        return
+      }
+
+      const url = URL.createObjectURL(record.blob)
+      if (!mountedRef.current) {
+        URL.revokeObjectURL(url)
+        return
+      }
+      objectUrlsRef.current.add(url)
+      const index = orderedAttachments.findIndex((attachmentItem) => attachmentItem.id === item.id)
+      setImages((current) => ({ ...current, [item.id]: {
+        status: 'loaded',
+        slide: makeImageSlide(item, index, url),
+      } }))
+    }).catch(() => {
+      if (mountedRef.current) setImages((current) => ({ ...current, [item.id]: { status: 'error' } }))
+    })
   }, [orderedAttachments])
 
   useEffect(() => {
-    let live = true
-    let url
-    getImageAttachment(activeId).then((record) => {
-      if (!record?.blob) throw new Error('The image is no longer available.')
-      url = URL.createObjectURL(record.blob)
-      if (live) setImage({ id: activeId, url })
-      else URL.revokeObjectURL(url)
-    }).catch(() => {
-      if (live) setImage({ id: activeId, error: 'This image is no longer available.' })
-    })
-    return () => {
-      live = false
-      if (url) URL.revokeObjectURL(url)
-    }
-  }, [activeId])
+    const indices = [activeIndex - 1, activeIndex, activeIndex + 1]
+      .filter((index) => index >= 0 && index < orderedAttachments.length)
+    indices.forEach((index) => loadAttachment(orderedAttachments[index]))
+  }, [activeIndex, attachmentSignature, loadAttachment, orderedAttachments])
 
-  useEffect(() => {
-    const onKeyDown = (event) => {
-      if (event.key === 'ArrowLeft') { event.preventDefault(); selectImage(Math.max(0, activeIndex - 1)) }
-      if (event.key === 'ArrowRight') { event.preventDefault(); selectImage(Math.min(orderedAttachments.length - 1, activeIndex + 1)) }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [activeIndex, orderedAttachments.length, selectImage])
+  const loadingSlides = useMemo(() => orderedAttachments.map((item, index) => makeImageSlide(
+    item,
+    index,
+    makePlaceholder('Loading image…'),
+  )), [orderedAttachments])
+  const errorSlides = useMemo(() => orderedAttachments.map((item, index) => makeImageSlide(
+    item,
+    index,
+    makePlaceholder('This image is no longer available.'),
+  )), [orderedAttachments])
+  const slides = useMemo(() => orderedAttachments.map((item, index) => {
+    const image = images[item.id]
+    if (image?.status === 'loaded') return image.slide
+    if (image?.status === 'error') return errorSlides[index]
+    return loadingSlides[index]
+  }), [errorSlides, images, loadingSlides, orderedAttachments])
 
-  const changeZoom = useCallback((amount) => {
-    setZoom((current) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current * amount)))
-  }, [])
+  const activeAttachment = orderedAttachments[activeIndex] ?? attachment
+  const handleView = useCallback(({ index }) => {
+    setSelection({ attachmentId: attachment.id, index })
+  }, [attachment.id])
+  const isActiveImageLoaded = images[activeAttachment.id]?.status === 'loaded'
 
-  const onWheel = useCallback((event) => {
-    event.preventDefault()
-    changeZoom(event.deltaY < 0 ? 1.12 : 1 / 1.12)
-  }, [changeZoom])
-
-  return <Modal title={`${activeAttachment.boqCode} · Image ${activeIndex + 1} of ${orderedAttachments.length}`} onClose={onClose} size="wide">
-    <div className="boq-image-preview-shell">
-      <button type="button" className="boq-image-nav boq-image-nav-previous" aria-label="Previous image" title="Previous image" disabled={activeIndex === 0} onClick={() => selectImage(activeIndex - 1)}><ChevronLeft /></button>
-      <div className="boq-image-preview" onWheel={onWheel} aria-label="Image preview; use the mouse wheel to zoom">
-        {image?.id === activeId && image.url
-          ? <img src={image.url} alt={`Detail image ${activeIndex + 1} for ${activeAttachment.boqCode}`} style={{ transform: `scale(${zoom})` }} />
-          : <span role="status">{image?.error ?? 'Loading image…'}</span>}
-      </div>
-      <button type="button" className="boq-image-nav boq-image-nav-next" aria-label="Next image" title="Next image" disabled={activeIndex >= orderedAttachments.length - 1} onClick={() => selectImage(activeIndex + 1)}><ChevronRight /></button>
-    </div>
-    <div className="boq-image-preview-toolbar" aria-label="Image zoom controls">
-      <button type="button" className="secondary-button" aria-label="Zoom out" title="Zoom out" disabled={zoom <= MIN_ZOOM} onClick={() => changeZoom(1 / 1.2)}><ZoomOut /></button>
-      <span aria-live="polite">{Math.round(zoom * 100)}%</span>
-      <button type="button" className="secondary-button" aria-label="Zoom in" title="Zoom in" disabled={zoom >= MAX_ZOOM} onClick={() => changeZoom(1.2)}><ZoomIn /></button>
-      <button type="button" className="secondary-button" onClick={() => setZoom(1)}>Reset zoom</button>
-    </div>
-    <footer className="modal-actions">
-      <button type="button" className="danger-button" onClick={() => onDeleteRequest(activeAttachment)}>Delete image</button>
-      <button type="button" className="secondary-button" onClick={onClose}>Close</button>
-    </footer>
-  </Modal>
+  return <Lightbox
+    open
+    close={onClose}
+    slides={slides}
+    index={activeIndex}
+    plugins={[Zoom]}
+    zoom={{ scrollToZoom: true, maxZoomPixelRatio: 4 }}
+    carousel={{ finite: true, preload: 0, imageFit: 'contain' }}
+    controller={{ closeOnBackdropClick: false }}
+    className="boq-lightbox"
+    toolbar={{ buttons: ['zoom', 'close'] }}
+    on={{ view: handleView }}
+    render={{
+      slideHeader: () => <div className="boq-lightbox-title">{activeAttachment.boqCode} · Image {activeIndex + 1} of {orderedAttachments.length}</div>,
+      buttonZoom: (zoomState) => <ZoomControls zoomState={zoomState} isLoaded={isActiveImageLoaded} />,
+      controls: () => <>
+        <footer className="boq-lightbox-actions">
+          <button type="button" className="danger-button" onClick={() => onDeleteRequest(activeAttachment)}>Delete image</button>
+          <button type="button" className="secondary-button" onClick={onClose}>Close</button>
+        </footer>
+      </>,
+    }}
+  />
 }

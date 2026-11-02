@@ -178,3 +178,152 @@ database.version(17).stores({
   boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
   boqWorkbookBlobs: '&workbookId, projectId',
 })
+database.version(18).stores({
+  ...withAttachments,
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: null,
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+  costRevisions: '&id, projectId, [projectId+number], releasedAt',
+  costRevisionAssets: '&id, revisionId, projectId, kind',
+}).upgrade(async (transaction) => {
+  // Existing local projects receive a baseline on first application-level open.
+  // Do not do workbook parsing or release preparation in a schema transaction.
+  await transaction.table('projects').toCollection().modify((project) => {
+    project.costRevisionState ??= 'draft'
+    project.latestCostRevisionNumber ??= null
+    project.legacyBaselinePending ??= true
+  })
+})
+database.version(19).stores({
+  ...withAttachments,
+  projects: 'id, updatedAt, createdAt, name, revisionFamilyId, [revisionFamilyId+projectRevisionNumber]',
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: null,
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+  costRevisions: '&id, projectId, [projectId+number], releasedAt',
+  costRevisionAssets: '&id, revisionId, projectId, kind',
+}).upgrade(async (transaction) => {
+  await transaction.table('projects').toCollection().modify((project) => {
+    project.revisionFamilyId ??= project.id
+    // A migrated record is one workspace; checkpoint numbers are not workspace numbers.
+    project.projectRevisionNumber ??= 0
+    project.sourceProjectId ??= null
+    project.sourceReleaseId ??= null
+  })
+})
+database.version(20).stores({
+  ...withAttachments,
+  projects: 'id, updatedAt, createdAt, name, revisionFamilyId, [revisionFamilyId+projectRevisionNumber]',
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: null,
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+  costRevisions: '&id, projectId, [projectId+number], releasedAt',
+  costRevisionAssets: '&id, revisionId, projectId, kind',
+}).upgrade(async (transaction) => {
+  // v19 briefly inferred workspace numbers from release checkpoint numbers.
+  // Repair only root projects with no workspace Rev 0, preserving release history.
+  const table = transaction.table('projects')
+  const projects = await table.toArray()
+  const families = new Map()
+  for (const project of projects) {
+    const familyId = project.revisionFamilyId ?? project.id
+    const members = families.get(familyId) ?? []
+    members.push(project)
+    families.set(familyId, members)
+  }
+  for (const [familyId, members] of families) {
+    const root = members.find((project) => project.id === familyId && (project.sourceProjectId ?? null) === null)
+    if (!root || !Number.isInteger(root.projectRevisionNumber) || root.projectRevisionNumber === 0) continue
+    const ordered = members.filter((project) => project !== root).sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt) || left.id.localeCompare(right.id))
+    await table.put({ ...root, revisionFamilyId: familyId, projectRevisionNumber: 0 })
+    for (const [index, project] of ordered.entries()) await table.put({ ...project, revisionFamilyId: familyId, projectRevisionNumber: index + 1 })
+  }
+})
+database.version(21).stores({
+  ...withAttachments,
+  projects: 'id, updatedAt, createdAt, name, revisionFamilyId, [revisionFamilyId+projectRevisionNumber]',
+  projectFamilies: '&id, name, updatedAt',
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: null,
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+  costRevisions: '&id, projectId, [projectId+number], releasedAt',
+  costRevisionAssets: '&id, revisionId, projectId, kind',
+}).upgrade(async (transaction) => {
+  const projects = await transaction.table('projects').toArray()
+  const families = new Map()
+  for (const project of projects) {
+    const id = project.revisionFamilyId ?? project.id
+    const members = families.get(id) ?? []
+    members.push(project)
+    families.set(id, members)
+  }
+  const familyRecords = []
+  for (const [id, members] of families) {
+    const ordered = [...members].sort((left, right) => (left.projectRevisionNumber ?? 0) - (right.projectRevisionNumber ?? 0) || left.id.localeCompare(right.id))
+    const root = members.find((project) => project.id === id)
+    const selected = ordered.find((project) => project.id === root?.id) ?? ordered.at(-1)
+    familyRecords.push({ id, name: root?.name ?? ordered[0].name, selectedRevisionId: selected.id,
+      nextRevisionNumber: Math.max(0, ...members.map((project) => project.projectRevisionNumber ?? 0)) + 1,
+      createdAt: root?.createdAt ?? ordered[0].createdAt, updatedAt: root?.updatedAt ?? ordered[0].updatedAt })
+  }
+  if (familyRecords.length) await transaction.table('projectFamilies').bulkAdd(familyRecords)
+})
+database.version(22).stores({
+  ...withAttachments,
+  projects: 'id, updatedAt, createdAt, name, revisionFamilyId, [revisionFamilyId+projectRevisionNumber]',
+  projectFamilies: '&id, name, updatedAt',
+  deletedProjectRevisions: '&revisionId, familyId, deletedAt',
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: null,
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+  costRevisions: '&id, projectId, [projectId+number], releasedAt',
+  costRevisionAssets: '&id, revisionId, projectId, kind',
+})
+database.version(23).stores({
+  ...withAttachments,
+  projects: 'id, updatedAt, createdAt, name, revisionFamilyId, [revisionFamilyId+projectRevisionNumber]',
+  projectFamilies: '&id, name, updatedAt',
+  deletedProjectRevisions: '&revisionId, familyId, deletedAt',
+  attachmentBlobs: 'id, projectId, sheetId',
+  learnedRemarkPhrases: 'key, frequency, lastUsedAt',
+  learnedRemarkWords: 'key, frequency, lastUsedAt',
+  remarkWordHistoryMeta: 'key',
+  rfiDocuments: 'projectId, updatedAt',
+  rfiImageBlobs: 'id, projectId',
+  boqWorkbooks: null,
+  boqSheetWorkbooks: '&sheetId, projectId, &workbookId',
+  boqWorkbookBlobs: '&workbookId, projectId',
+  costRevisions: '&id, projectId, [projectId+number], releasedAt',
+  costRevisionAssets: '&id, revisionId, projectId, kind',
+  resourceScenarioDocuments: '&projectId',
+})

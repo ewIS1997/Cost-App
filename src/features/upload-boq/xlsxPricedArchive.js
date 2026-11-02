@@ -356,7 +356,7 @@ async function readTargetWorksheet(blob, metadata) {
 }
 
 function getPlanTargets(exportPlan) {
-  return exportPlan.entries.filter((entry) => entry.exportStatus === 'ready')
+  return exportPlan.entries.filter((entry) => entry.targets.length)
     .flatMap((entry) => entry.targets.map((target) => ({
       ...target,
       sellingUnitPrice: entry.sellingUnitPrice,

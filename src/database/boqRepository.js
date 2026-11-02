@@ -4,6 +4,7 @@ import { validateProject, validateWorksheet } from '../domain/validation.js'
 import { validatePricingFactor } from '../features/upload-boq/boqPricing.js'
 import { BOQ_COLUMN_FIELDS, normalizeBoqMapping } from '../features/upload-boq/boqWorkbookParse.js'
 import { isWorksheetRowPopulated } from '../domain/worksheetRowContent.js'
+import { assertCostDraft } from '../domain/costRevisions.js'
 
 export function isSheetPristineForBoqImport(project, sheet) {
   return Boolean(project && sheet && !sheet.data.rows.some(isWorksheetRowPopulated)
@@ -61,6 +62,7 @@ export async function savePricingFactor(projectId, value) {
   return database.transaction('rw', database.projects, database.sheets, async () => {
     const project = await database.projects.get(projectId)
     if (!project) throw new Error('The project no longer exists.')
+    assertCostDraft(project)
     const updated = { ...project, pricingFactor, updatedAt: new Date().toISOString() }
     const sheets = await database.sheets.where('projectId').equals(projectId).toArray()
     const errors = validateProject(updated, sheets)
@@ -105,11 +107,15 @@ function assertNoForeignReferences(sheet, workbookRecords, ownedWorkbookId = nul
 export async function commitOriginalBoqImport({ projectId, expectedSheetId, expectedProjectUpdatedAt, expectedSheetUpdatedAt, expectedWorkbookId = null, operation = 'upload', candidateSheet, metadata, blob }) {
   validateImportMetadata(projectId, expectedSheetId, candidateSheet, metadata, blob)
   if (!['upload', 'replace'].includes(operation)) throw new Error('Unknown BOQ import operation.')
-  const result = await database.transaction('rw', database.projects, database.sheets, database.boqSheetWorkbooks, database.boqWorkbookBlobs, database.attachments, database.attachmentBlobs, async () => {
+  const result = await database.transaction('rw', database.projects, database.sheets, database.projectFamilies, database.boqSheetWorkbooks, database.boqWorkbookBlobs, database.attachments, database.attachmentBlobs, async () => {
     const project = await database.projects.get(projectId)
     const sheets = (await database.sheets.where('projectId').equals(projectId).toArray()).sort((a, b) => a.position - b.position)
     const target = sheets.find((sheet) => sheet.id === expectedSheetId)
     if (!project || !target || project.activeSheetId !== expectedSheetId) throw new Error('The active worksheet changed during import. Reopen Upload BOQ and try again.')
+    assertCostDraft(project)
+    const family = await database.projectFamilies.get(project.revisionFamilyId ?? project.id)
+    if (family && family.selectedRevisionId !== project.id) throw new Error('This is no longer the selected project revision. Select it again and reopen Upload BOQ.')
+    if (target.projectId !== projectId || candidateSheet.projectId !== target.projectId || candidateSheet.id !== target.id) throw new Error('The target worksheet does not belong to the selected project revision.')
     if ((expectedProjectUpdatedAt && project.updatedAt !== expectedProjectUpdatedAt) || (expectedSheetUpdatedAt && target.updatedAt !== expectedSheetUpdatedAt)) throw new Error('The project changed during import. Reopen Upload BOQ and review the preview again.')
     const oldMetadata = await database.boqSheetWorkbooks.get(expectedSheetId)
     if (oldMetadata && oldMetadata.projectId !== projectId) throw new Error('The linked BOQ belongs to a different project.')
@@ -127,7 +133,9 @@ export async function commitOriginalBoqImport({ projectId, expectedSheetId, expe
     if (savedMetadata.references.some((reference) => reference.workbookId !== savedMetadata.workbookId)) throw new Error('The prepared BOQ references do not match the workbook.')
     const timestamp = new Date().toISOString()
     if (oldMetadata) {
-      const ids = await database.attachments.where('sheetId').equals(target.id).primaryKeys()
+      const attachments = await database.attachments.where('sheetId').equals(target.id).toArray()
+      if (attachments.some((attachment) => attachment.projectId !== projectId || attachment.sheetId !== target.id)) throw new Error('Worksheet images have inconsistent project ownership; replacement was cancelled.')
+      const ids = attachments.map((attachment) => attachment.id)
       await database.attachmentBlobs.bulkDelete(ids); await database.attachments.bulkDelete(ids)
       await database.boqWorkbookBlobs.delete(oldMetadata.workbookId)
       await database.boqSheetWorkbooks.delete(target.id)
@@ -146,6 +154,7 @@ export async function removeOriginalBoq({ projectId, sheetId, expectedWorkbookId
   const result = await database.transaction('rw', database.projects, database.sheets, database.boqSheetWorkbooks, database.boqWorkbookBlobs, database.attachments, database.attachmentBlobs, async () => {
     const project = await database.projects.get(projectId), sheet = await database.sheets.get(sheetId), metadata = await database.boqSheetWorkbooks.get(sheetId)
     if (!project || !sheet || sheet.projectId !== projectId || !metadata || metadata.workbookId !== expectedWorkbookId) throw new Error('The worksheet or linked BOQ changed. Refresh and try again.')
+    assertCostDraft(project)
     if (typeof expectedSheetUpdatedAt !== 'string' || sheet.updatedAt !== expectedSheetUpdatedAt) throw new Error('The worksheet changed since you opened Remove BOQ. Reopen the confirmation and review it again.')
     const sheets = await database.sheets.where('projectId').equals(projectId).toArray()
     assertNoMovedReferences(project, sheets, metadata, sheetId)

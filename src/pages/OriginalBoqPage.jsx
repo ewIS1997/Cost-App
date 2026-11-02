@@ -41,6 +41,7 @@ export function OriginalBoqPage() {
   const [error, setError] = useState('')
   const [worksheetError, setWorksheetError] = useState('')
   const [viewsByWorksheet, setViewsByWorksheet] = useState({})
+  const [filteredWorksheetRows, setFilteredWorksheetRows] = useState(null)
   const [viewRevision, setViewRevision] = useState(0)
   const [openPanel, setOpenPanel] = useState('')
   const [rowRangeDraft, setRowRangeDraft] = useState('')
@@ -87,15 +88,30 @@ export function OriginalBoqPage() {
   const zoom = currentView.zoom ?? 1
   const { filter: rowStatusFilter, search: rowItemSearch, hiddenRanges: hiddenRowRanges, manualRange: rowRange, headerRow: filterHeaderRow, columnFilters } = currentView
   const isImportedWorksheet = Boolean(metadata && worksheetIndex !== '' && Number(worksheetIndex) === metadata.selectedSheetIndex)
+  const calculatedFilteredRows = useMemo(() => deriveFilteredRows({ worksheet, liveCells: displayLiveCells, rowCount: worksheet?.rowCount ?? 0, headerRow: filterHeaderRow, filters: columnFilters }), [worksheet, displayLiveCells, filterHeaderRow, columnFilters])
+  const filteredViewActive = Object.values(columnFilters ?? {}).some((filter) => filter && (Array.isArray(filter.selected) || filter.condition || filter.search))
+  const statusViewActive = rowStatusFilter !== 'all' || Boolean(rowItemSearch.trim())
+  const viewScopeKey = `${project?.id ?? ''}:${metadata?.workbookId ?? ''}:${worksheetIndex}:${filterHeaderRow ?? ''}`
+  const stableFilteredRows = filteredWorksheetRows?.scopeKey === viewScopeKey
+    ? filteredWorksheetRows.rows
+    : filteredViewActive || statusViewActive
+      ? deriveVisibleRowModel({
+        rowCount: worksheet?.rowCount ?? 0,
+        worksheetIndex: Number(worksheetIndex), metadata,
+        filter: rowStatusFilter, search: rowItemSearch,
+        pricingItems: livePreview.pricingItems ?? [], headerRow: filterHeaderRow,
+        filteredRows: calculatedFilteredRows,
+      }).sourceRows
+      : null
   const visibleRows = useMemo(() => deriveVisibleRowModel({
     rowCount: worksheet?.rowCount ?? 0,
     worksheetIndex: Number(worksheetIndex), metadata,
-    filter: rowStatusFilter, search: rowItemSearch,
+    filter: stableFilteredRows === null ? rowStatusFilter : 'all', search: stableFilteredRows === null ? rowItemSearch : '',
     hiddenRanges: hiddenRowRanges, manualRange: rowRange,
     pricingItems: livePreview.pricingItems ?? [],
     headerRow: filterHeaderRow,
-    filteredRows: deriveFilteredRows({ worksheet, liveCells: displayLiveCells, rowCount: worksheet?.rowCount ?? 0, headerRow: filterHeaderRow, filters: columnFilters }),
-  }), [worksheet, worksheetIndex, metadata, rowStatusFilter, rowItemSearch, hiddenRowRanges, rowRange, filterHeaderRow, columnFilters, livePreview.pricingItems, displayLiveCells])
+    filteredRows: stableFilteredRows,
+  }), [worksheet, worksheetIndex, metadata, rowStatusFilter, rowItemSearch, hiddenRowRanges, rowRange, filterHeaderRow, stableFilteredRows, livePreview.pricingItems])
   const unfilteredRows = useMemo(() => deriveVisibleRowModel({
     rowCount: worksheet?.rowCount ?? 0,
     worksheetIndex: Number(worksheetIndex), metadata,
@@ -145,6 +161,22 @@ export function OriginalBoqPage() {
     setViewError('')
   }
 
+  function captureFilteredWorksheetRows({ statusFilter = rowStatusFilter, itemSearch = rowItemSearch, filters = columnFilters, headerRow = filterHeaderRow } = {}) {
+    if (!worksheet || loadedWorksheetIndex !== String(worksheetIndex)) return null
+    const hasColumnFilter = Object.values(filters ?? {}).some((filter) => filter && (Array.isArray(filter.selected) || filter.condition || filter.search))
+    if (!hasColumnFilter && statusFilter === 'all' && !itemSearch.trim()) return null
+    const columnRows = deriveFilteredRows({ worksheet, liveCells: displayLiveCells, rowCount: worksheet.rowCount, headerRow, filters })
+    const model = deriveVisibleRowModel({
+      rowCount: worksheet.rowCount,
+      worksheetIndex: Number(worksheetIndex), metadata,
+      filter: statusFilter, search: itemSearch,
+      pricingItems: livePreview.pricingItems ?? [],
+      headerRow,
+      filteredRows: columnRows,
+    })
+    return { scopeKey: `${project?.id ?? ''}:${metadata?.workbookId ?? ''}:${worksheetIndex}:${headerRow ?? ''}`, rows: model.sourceRows ?? Array.from({ length: model.count }, (_, index) => model.at(index)) }
+  }
+
   function setSmartSearch(value) {
     setSearchByWorksheet((current) => ({ ...current, [String(worksheetIndex)]: value }))
     setActiveMatchIndex(0)
@@ -157,6 +189,7 @@ export function OriginalBoqPage() {
       return
     }
     updateCurrentView({ headerRow: row, columnFilters: {} })
+    setFilteredWorksheetRows(captureFilteredWorksheetRows({ statusFilter: rowStatusFilter, itemSearch: rowItemSearch, filters: {}, headerRow: row }))
     setHeaderRowDraft({ worksheet: String(worksheetIndex), value: row ? String(row) : '' })
     setHeaderError('')
     setFilterColumn(null)
@@ -191,6 +224,7 @@ export function OriginalBoqPage() {
   function resetCurrentView() {
     if (storageKey) clearOriginalBoqView(storageKey)
     updateCurrentView({ ...defaultView })
+    setFilteredWorksheetRows(null)
     setViewRevision((revision) => revision + 1)
     setFilterColumn(null)
     setViewError('')
@@ -209,6 +243,7 @@ export function OriginalBoqPage() {
     if (filter) columnFilters[column] = filter
     else delete columnFilters[column]
     updateCurrentView({ columnFilters })
+    setFilteredWorksheetRows(captureFilteredWorksheetRows({ filters: columnFilters }))
   }
 
   function closeViewPanel() {
@@ -326,7 +361,7 @@ export function OriginalBoqPage() {
     </header>
 
     <div className="original-boq-toolbar">
-      <label className="original-boq-worksheet-field"><span>Worksheet</span><select name="originalWorksheet" aria-label="Choose original BOQ worksheet" value={worksheetIndex} disabled={!parsed || loadingWorkbook || loadingWorksheet} onChange={(event) => { setWorksheet(null); setLoadedWorksheetIndex(''); setWorksheetIndex(event.target.value); setFilterColumn(null); setActiveMatchIndex(0) }}>
+      <label className="original-boq-worksheet-field"><span>Worksheet</span><select name="originalWorksheet" aria-label="Choose original BOQ worksheet" value={worksheetIndex} disabled={!parsed || loadingWorkbook || loadingWorksheet} onChange={(event) => { setWorksheet(null); setLoadedWorksheetIndex(''); setFilteredWorksheetRows(null); setWorksheetIndex(event.target.value); setFilterColumn(null); setActiveMatchIndex(0) }}>
         {(parsed?.worksheets ?? []).map((item) => <option value={item.index} key={`${item.index}:${item.name}`}>{item.name}</option>)}
       </select></label>
       <div className="original-boq-zoom" role="group" aria-label="Preview zoom">
@@ -347,9 +382,9 @@ export function OriginalBoqPage() {
       </div>
       {openPanel === 'rows' && <div id="original-boq-rows-panel" className="original-boq-view-panel original-boq-rows-panel" role="region" aria-label="Row view controls" onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); closeViewPanel() } }}>
         <div className="original-boq-panel-heading"><div><strong>Rows</strong><span>View only—not saved to the workbook</span></div><button type="button" className="icon-button" aria-label="Close row controls" onClick={closeViewPanel}><X aria-hidden="true" /></button></div>
-        <label className="original-boq-control-field"><span>Show</span><select autoFocus value={isImportedWorksheet ? currentView.filter : 'all'} disabled={!isImportedWorksheet} onChange={(event) => updateCurrentView({ filter: event.target.value })}>{BOQ_ROW_FILTERS.map((filter) => <option key={filter.value} value={filter.value}>{filter.label}</option>)}</select></label>
+        <label className="original-boq-control-field"><span>Show</span><select autoFocus value={isImportedWorksheet ? currentView.filter : 'all'} disabled={!isImportedWorksheet} onChange={(event) => { const filter = event.target.value; setFilteredWorksheetRows(captureFilteredWorksheetRows({ statusFilter: filter })); updateCurrentView({ filter }) }}>{BOQ_ROW_FILTERS.map((filter) => <option key={filter.value} value={filter.value}>{filter.label}</option>)}</select></label>
         {!isImportedWorksheet && <p className="original-boq-control-hint">BOQ status filters are available on the imported source worksheet. Use a row range to focus this sheet.</p>}
-        {isImportedWorksheet && <label className="original-boq-control-field"><span>Find BOQ item</span><span className="original-boq-search-input"><Search aria-hidden="true" /><input type="search" value={currentView.search} placeholder="Code or item number" onChange={(event) => updateCurrentView({ search: event.target.value })} /></span></label>}
+        {isImportedWorksheet && <label className="original-boq-control-field"><span>Find BOQ item</span><span className="original-boq-search-input"><Search aria-hidden="true" /><input type="search" value={currentView.search} placeholder="Code or item number" onChange={(event) => { const search = event.target.value; setFilteredWorksheetRows(captureFilteredWorksheetRows({ itemSearch: search })); updateCurrentView({ search }) }} /></span></label>}
         <form className="original-boq-range-form" onSubmit={applyManualRange}><label className="original-boq-control-field"><span>Limit to Excel rows</span><input value={rowRangeDraft} placeholder={`1:${worksheet?.rowCount ?? 0}`} inputMode="numeric" aria-describedby="original-boq-range-help" onChange={(event) => setRowRangeDraft(event.target.value)} /></label><button type="submit" className="secondary-button">Apply range</button><small id="original-boq-range-help">Enter an inclusive range, or leave blank and apply to clear the row limit.</small></form>
         <form className="original-boq-range-form" onSubmit={addHiddenRange}><label className="original-boq-control-field"><span>Hide Excel row or range</span><input value={hideRangeDraft} placeholder="e.g. 12 or 12:20" inputMode="numeric" onChange={(event) => setHideRangeDraft(event.target.value)} /></label><button type="submit" className="secondary-button"><EyeOff aria-hidden="true" /> Hide</button></form>
         {(currentView.manualRange || currentView.hiddenRanges.length > 0 || currentView.search || currentView.filter !== 'all') && <div className="original-boq-active-filters" aria-label="Active row view filters">

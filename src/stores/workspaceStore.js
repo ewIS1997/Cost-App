@@ -3,13 +3,14 @@ import { create } from 'zustand'
 import { HISTORY_BYTE_LIMIT, HISTORY_ENTRY_LIMIT, SHEET_NAME_LIMIT } from '../domain/constants.js'
 import { validateWorksheet } from '../domain/validation.js'
 import { getProjectResourceKey } from '../domain/projectResources.js'
-import { pruneGroupedOperations } from '../domain/groupedHistory.js'
 import { updateWorksheetRowRate } from '../domain/worksheetRates.js'
-import { areScenarioRowsCurrent } from '../domain/resourceScenarios.js'
+import { areScenarioRowsCurrent, buildResourceScenarioPreview } from '../domain/resourceScenarios.js'
 import { reconcileReportRemarks } from '../domain/reportRemarks.js'
 import { reconcileReportDescriptions } from '../domain/reportDescriptions.js'
 import { reconcileReportItemText as reconcileItemText } from '../domain/reportItemText.js'
-import { createAssembly, createSheet, createSheetRowDeletionIntent, deleteAssembly, deleteSheet, duplicateSheet, loadProjectWithSheets, readSettings, renameAssembly, renameSheet, saveProjectMetadata, saveCoordinator, saveReportTableChanges } from '../database/repositories.js'
+import { assertCostDraft } from '../domain/costRevisions.js'
+import { createId } from '../domain/normalization.js'
+import { applyProjectResourceRates, createAssembly, createSheet, createSheetRowDeletionIntent, deleteAssembly, deleteSheet, duplicateSheet, loadProjectWithSheets, readSettings, renameAssembly, renameSheet, saveProjectMetadata, saveCoordinator, saveReportTableChanges } from '../database/repositories.js'
 
 const clone = (value) => structuredClone(value)
 const uniqueSheetName = (sheets, base) => {
@@ -19,6 +20,13 @@ const uniqueSheetName = (sheets, base) => {
   return name
 }
 const historySize = (entries) => entries.reduce((total, entry) => total + JSON.stringify(entry).length, 0)
+const historyComparable = (data) => {
+  const comparable = clone(data)
+  delete comparable.filters
+  delete comparable.sort
+  return comparable
+}
+const sameHistoryData = (left, right) => JSON.stringify(historyComparable(left)) === JSON.stringify(historyComparable(right))
 let loadGeneration = 0
 const deriveSaveStatus = (dirtySheetIds, failedSheetIds) => failedSheetIds.length ? 'Save failed' : dirtySheetIds.length ? 'Saving...' : 'Saved'
 let syncSaveSubscriptions = () => {}
@@ -31,16 +39,67 @@ export const useWorkspaceStore = create((set, get) => {
     return true
   }
   const rateOperations = { undo: [], redo: [] }
+  const groupedHistoryMarkers = new Map()
   const reportOperations = { undo: [], redo: [] }
   let reportWriteInProgress = false
   const assertNoReportWrite = () => {
     if (reportWriteInProgress) throw new Error('A Report edit is being saved. Wait for it to finish, then try again.')
   }
   const deletionHistory = new Map()
+  const historyMarkersFor = (sheetId) => {
+    if (!groupedHistoryMarkers.has(sheetId)) groupedHistoryMarkers.set(sheetId, { undo: [], redo: [] })
+    return groupedHistoryMarkers.get(sheetId)
+  }
+  const alignHistoryMarkers = (markers, history) => history.length ? markers.slice(-history.length) : []
+  const invalidateGroupedRedoFor = (sheetIds, histories) => {
+    const affected = new Set(sheetIds)
+    let expanded = true
+    while (expanded) {
+      expanded = false
+      for (const operation of rateOperations.redo) {
+        if (!operation.changes.some((change) => affected.has(change.sheetId))) continue
+        for (const change of operation.changes) {
+          if (!affected.has(change.sheetId)) { affected.add(change.sheetId); expanded = true }
+        }
+      }
+    }
+    const invalidated = rateOperations.redo.filter((operation) => operation.changes.some((change) => affected.has(change.sheetId)))
+    if (!invalidated.length) return histories
+
+    rateOperations.redo = rateOperations.redo.filter((operation) => !invalidated.includes(operation))
+    for (const sheetId of affected) {
+      const groupMarkers = historyMarkersFor(sheetId)
+      groupMarkers.redo = []
+      const deletionMarkers = deletionHistory.get(sheetId)
+      if (deletionMarkers) deletionMarkers.redo = []
+      const history = histories[sheetId] ?? { undo: [], redo: [] }
+      histories[sheetId] = { ...history, redo: [] }
+    }
+    return histories
+  }
+  const clearGroupedHistoryFor = (sheetId) => {
+    const affected = new Set([sheetId])
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const direction of ['undo', 'redo']) for (const operation of rateOperations[direction]) {
+        if (operation.changes.some((change) => affected.has(change.sheetId))) {
+          for (const change of operation.changes) if (!affected.has(change.sheetId)) { affected.add(change.sheetId); changed = true }
+        }
+      }
+    }
+    for (const id of affected) {
+      groupedHistoryMarkers.set(id, { undo: [], redo: [] })
+      deletionHistory.delete(id)
+    }
+    for (const direction of ['undo', 'redo']) rateOperations[direction] = rateOperations[direction].filter((operation) => !operation.changes.some((change) => affected.has(change.sheetId)))
+    return affected
+  }
   // Grouped edits cross sheet boundaries and must be saved/undone as one operation.
   const commitSheetGroup = (changes) => {
     assertNoReportWrite()
     const current = get()
+    assertCostDraft(current.project)
     const prepared = changes.map(({ sheetId, data }) => {
       const sheet = current.sheets.find((item) => item.id === sheetId)
       if (!sheet) throw new Error('A worksheet in this project is no longer available.')
@@ -52,20 +111,23 @@ export const useWorkspaceStore = create((set, get) => {
       return { before: clone(sheet.data), sheet: { ...sheet, data: clone(data) } }
     }).filter(({ before, sheet }) => JSON.stringify(before) !== JSON.stringify(sheet.data))
     if (!prepared.length) return []
-    let histories = { ...current.histories }
+    const groupId = createId()
+    let histories = invalidateGroupedRedoFor(prepared.map(({ sheet }) => sheet.id), { ...current.histories })
     const dirty = new Set(current.dirtySheetIds), failed = new Set(current.failedSheetIds)
     for (const { before, sheet } of prepared) {
       const undo = [...(histories[sheet.id]?.undo ?? []), before]
       while (undo.length > HISTORY_ENTRY_LIMIT || historySize(undo) > HISTORY_BYTE_LIMIT) undo.shift()
       histories[sheet.id] = { undo, redo: [] }
+      const groupMarkers = historyMarkersFor(sheet.id)
+      groupMarkers.undo = alignHistoryMarkers([...groupMarkers.undo, groupId], undo)
+      groupMarkers.redo = []
       const markers = deletionHistory.get(sheet.id) ?? { undo: [], redo: [] }
-      markers.undo = [...markers.undo, null].slice(-undo.length)
+      markers.undo = alignHistoryMarkers([...markers.undo, null], undo)
       markers.redo = []
       deletionHistory.set(sheet.id, markers)
       dirty.add(sheet.id); failed.delete(sheet.id)
     }
-    rateOperations.undo.push({ changes: prepared.map(({ before, sheet }) => ({ sheetId: sheet.id, before, after: clone(sheet.data) })) })
-    rateOperations.redo = []
+    rateOperations.undo.push({ id: groupId, changes: prepared.map(({ before, sheet }) => ({ sheetId: sheet.id, before, after: clone(sheet.data) })) })
     set({ sheets: current.sheets.map((item) => prepared.find((change) => change.sheet.id === item.id)?.sheet ?? item), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
     const affectedIds = prepared.map(({ sheet }) => sheet.id)
     saveCoordinator.saveGroup(() => {
@@ -82,20 +144,32 @@ export const useWorkspaceStore = create((set, get) => {
     assertNoReportWrite()
     const source = direction === 'undo' ? rateOperations.undo : rateOperations.redo
     const target = direction === 'undo' ? rateOperations.redo : rateOperations.undo
-    const operation = source.at(-1)
-    if (!operation?.changes.some((change) => change.sheetId === sheetId)) return false
+    const markersForSheet = historyMarkersFor(sheetId)
+    const groupId = markersForSheet[direction].at(-1)
+    if (!groupId) return 'not-applicable'
+    const operationIndex = source.findIndex((item) => item.id === groupId)
+    if (operationIndex < 0) return 'blocked'
+    const operation = source[operationIndex]
     const state = get()
-    const field = direction === 'undo' ? 'after' : 'before'
-    const matches = operation.changes.every((change) => JSON.stringify(state.sheets.find((sheet) => sheet.id === change.sheetId)?.data) === JSON.stringify(change[field]))
-    if (!matches) {
-      const selectedChange = operation.changes.find((change) => change.sheetId === sheetId)
-      const selectedMatches = JSON.stringify(state.sheets.find((sheet) => sheet.id === sheetId)?.data) === JSON.stringify(selectedChange[field])
-      // The selected sheet is already at this group boundary, but another
-      // affected sheet has newer work. Do not fall through to a partial undo.
-      if (selectedMatches) return true
-      return false
-    }
-    const changes = operation.changes.map((change) => ({ sheetId: change.sheetId, data: clone(change[direction === 'undo' ? 'before' : 'after']) }))
+    assertCostDraft(state.project)
+    const boundary = direction === 'undo' ? 'after' : 'before'
+    const historyBoundary = direction === 'undo' ? 'before' : 'after'
+    // A later ordinary edit has its own history entry and remains independently
+    // undoable. Only intercept when this group's snapshot is the next boundary.
+    if (operation.changes.some((change) => {
+      const memberHistory = state.histories[change.sheetId] ?? { undo: [], redo: [] }
+      return historyMarkersFor(change.sheetId)[direction].at(-1) !== groupId
+        || !sameHistoryData(memberHistory[direction].at(-1), change[historyBoundary])
+    })) return 'blocked'
+    const matches = operation.changes.every((change) => sameHistoryData(state.sheets.find((sheet) => sheet.id === change.sheetId)?.data, change[boundary]))
+    if (!matches) return 'blocked'
+    const changes = operation.changes.map((change) => {
+      const current = state.sheets.find((sheet) => sheet.id === change.sheetId)?.data
+      const data = clone(change[direction === 'undo' ? 'before' : 'after'])
+      data.filters = clone(current?.filters ?? {})
+      data.sort = clone(current?.sort ?? null)
+      return { sheetId: change.sheetId, data }
+    })
     for (const change of changes) {
       const errors = validateWorksheet(change.data)
       if (errors.length) throw new Error(errors[0])
@@ -110,10 +184,12 @@ export const useWorkspaceStore = create((set, get) => {
       const markers = deletionHistory.get(change.sheetId) ?? { undo: [], redo: [] }
       markers[direction === 'undo' ? 'redo' : 'undo'].push(markers[direction === 'undo' ? 'undo' : 'redo'].pop() ?? null)
       deletionHistory.set(change.sheetId, markers)
+      const groupMarkers = historyMarkersFor(change.sheetId)
+      groupMarkers[direction === 'undo' ? 'redo' : 'undo'].push(groupMarkers[direction === 'undo' ? 'undo' : 'redo'].pop() ?? null)
       dirty.add(change.sheetId); failed.delete(change.sheetId)
     }
     set({ sheets: state.sheets.map((sheet) => { const change = changes.find((item) => item.sheetId === sheet.id); return change ? { ...sheet, data: change.data } : sheet }), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
-    source.pop(); target.push(operation)
+    source.splice(operationIndex, 1); target.push(operation)
     const affectedIds = changes.map((change) => change.sheetId)
     saveCoordinator.saveGroup(() => {
       const latest = get().sheets
@@ -123,10 +199,11 @@ export const useWorkspaceStore = create((set, get) => {
       affectedIds.forEach((id) => { failed.add(id); dirty.add(id) })
       set({ failedSheetIds: [...failed], dirtySheetIds: [...dirty], saveStatus: 'Save failed' })
     })
-    return true
+    return 'applied'
   }
   const applyReportHistory = async (direction) => {
     assertNoReportWrite()
+    assertCostDraft(get().project)
     reportWriteInProgress = true
     try {
     const source = direction === 'undo' ? reportOperations.undo : reportOperations.redo
@@ -190,7 +267,9 @@ export const useWorkspaceStore = create((set, get) => {
       assertNoReportWrite()
      const generation = ++loadGeneration
      const current = get()
-     if (current.project?.id === projectId && !force) return current.project
+      if (current.project?.id === projectId && !force) {
+        return { project: current.project, sheets: current.sheets, assemblies: current.assemblies }
+      }
       if (current.project) await get().guardNavigation()
       assertNoReportWrite()
       if (generation !== loadGeneration) return null
@@ -202,24 +281,23 @@ export const useWorkspaceStore = create((set, get) => {
       assertNoReportWrite()
      if (generation !== loadGeneration) return null
      if (!loaded) {
-       rateOperations.undo = []; rateOperations.redo = []
+        rateOperations.undo = []; rateOperations.redo = []; groupedHistoryMarkers.clear()
        set({ project: null, sheets: [], assemblies: [], activeSheetId: null, histories: {}, dirtySheetIds: [], failedSheetIds: [], saveStatus: 'Saved', loading: false })
        syncSaveSubscriptions()
        return null
      }
      const activeSheetId = loaded.sheets.some((sheet) => sheet.id === loaded.project.activeSheetId) ? loaded.project.activeSheetId : loaded.sheets[0].id
      const histories = current.project?.id === projectId ? Object.fromEntries(Object.entries(current.histories).filter(([sheetId]) => loaded.sheets.some((sheet) => sheet.id === sheetId))) : {}
-      if (current.project?.id !== projectId) { rateOperations.undo = []; rateOperations.redo = []; reportOperations.undo = []; reportOperations.redo = []; deletionHistory.clear() }
+       if (current.project?.id !== projectId) { rateOperations.undo = []; rateOperations.redo = []; groupedHistoryMarkers.clear(); reportOperations.undo = []; reportOperations.redo = []; deletionHistory.clear() }
      set({ ...loaded, assemblies: loaded.assemblies ?? [], activeSheetId, histories, reportUndoCount: reportOperations.undo.length, reportRedoCount: reportOperations.redo.length, dirtySheetIds: [], failedSheetIds: [], saveStatus: 'Saved', loading: false })
     syncSaveSubscriptions()
     return loaded
   },
-   clear() { assertNoReportWrite(); loadGeneration++; rateOperations.undo=[];rateOperations.redo=[];reportOperations.undo=[];reportOperations.redo=[];deletionHistory.clear();set({ project: null, sheets: [], assemblies: [], activeSheetId: null, histories: {}, reportUndoCount: 0, reportRedoCount: 0, dirtySheetIds: [], failedSheetIds: [], saveStatus: 'Saved', navigationGuard: runNavigationGuards, loading: false }); syncSaveSubscriptions() },
-   clearSheetHistory(sheetId) {
-     const histories = { ...get().histories, [sheetId]: { undo: [], redo: [] } }
-     delete histories[sheetId]
-     rateOperations.undo = rateOperations.undo.filter((operation) => !operation.changes?.some((change) => change.sheetId === sheetId))
-     rateOperations.redo = rateOperations.redo.filter((operation) => !operation.changes?.some((change) => change.sheetId === sheetId))
+    clear() { assertNoReportWrite(); loadGeneration++; rateOperations.undo=[];rateOperations.redo=[];groupedHistoryMarkers.clear();reportOperations.undo=[];reportOperations.redo=[];deletionHistory.clear();set({ project: null, sheets: [], assemblies: [], activeSheetId: null, histories: {}, reportUndoCount: 0, reportRedoCount: 0, dirtySheetIds: [], failedSheetIds: [], saveStatus: 'Saved', navigationGuard: runNavigationGuards, loading: false }); syncSaveSubscriptions() },
+    clearSheetHistory(sheetId) {
+      const histories = { ...get().histories }
+      for (const id of clearGroupedHistoryFor(sheetId)) delete histories[id]
+      histories[sheetId] = { undo: [], redo: [] }
      reportOperations.undo = []; reportOperations.redo = []
      deletionHistory.delete(sheetId)
      set({ histories, reportUndoCount: 0, reportRedoCount: 0 })
@@ -242,8 +320,9 @@ export const useWorkspaceStore = create((set, get) => {
        throw new Error(`Unable to save pending worksheet changes: ${error.message}`, { cause: error })
      }
    },
-   async addSheet(name) {
-     const { project, sheets } = get()
+    async addSheet(name) {
+      const { project, sheets } = get()
+      assertCostDraft(project)
      await get().guardNavigation()
      await get().flushProject(project.id)
      const settings = await readSettings()
@@ -251,39 +330,39 @@ export const useWorkspaceStore = create((set, get) => {
      await get().load(project.id, true)
      return sheet
    },
-   async renameSheet(sheetId, name) {
-     const { sheets, project } = get()
+    async renameSheet(sheetId, name) {
+      const { sheets, project } = get()
+      assertCostDraft(project)
      await get().guardNavigation()
      await get().flushProject(project.id)
      const updated = await renameSheet(sheetId, uniqueSheetName(sheets.filter((sheet) => sheet.id !== sheetId), name))
      set({ sheets: get().sheets.map((sheet) => sheet.id === sheetId ? updated : sheet) })
      syncSaveSubscriptions()
    },
-   async duplicateSheet(sheetId, name) {
-     const { sheets, project } = get()
+    async duplicateSheet(sheetId, name) {
+      const { sheets, project } = get()
+      assertCostDraft(project)
      await get().guardNavigation()
      await get().flushProject(project.id)
      const copy = await duplicateSheet(sheetId, uniqueSheetName(sheets, name))
      await get().load(project.id, true)
      await get().activateSheet(copy.id)
    },
-   async deleteSheet(sheetId) {
-     const { project, histories } = get()
+    async deleteSheet(sheetId) {
+      const { project, histories } = get()
+      assertCostDraft(project)
      await get().guardNavigation()
      await get().flushProject(project.id)
       const active = await deleteSheet(sheetId)
       const loaded = await loadProjectWithSheets(project.id)
       reportOperations.undo = []; reportOperations.redo = []
-     const nextHistories = { ...histories }
-     delete nextHistories[sheetId]
-     for (const direction of ['undo', 'redo']) {
-       rateOperations[direction] = pruneGroupedOperations(rateOperations[direction], sheetId)
-     }
+      const nextHistories = { ...histories }
+      for (const id of clearGroupedHistoryFor(sheetId)) delete nextHistories[id]
       set({ ...loaded, activeSheetId: active, histories: nextHistories, reportUndoCount: 0, reportRedoCount: 0, dirtySheetIds: [], failedSheetIds: [], saveStatus: 'Saved' })
      syncSaveSubscriptions()
    },
    async retryFailedSaves() { const state=get(); if (state.project && state.failedSheetIds.length) await get().flushProject(state.project.id) },
-  async saveAssembly(assembly) { const saved=await createAssembly(assembly); set((state)=>({assemblies:[...state.assemblies,saved].sort((a,b)=>a.name.localeCompare(b.name,undefined,{sensitivity:'base'}))})); return saved },
+     async saveAssembly(assembly) { const saved=await createAssembly(assembly); set((state)=>({assemblies:[...state.assemblies,saved].sort((a,b)=>a.name.localeCompare(b.name,undefined,{sensitivity:'base'}))})); return saved },
   async renameAssembly(assemblyId,name) { const saved=await renameAssembly(assemblyId,name); set((state)=>({assemblies:state.assemblies.map((item)=>item.id===assemblyId?saved:item).sort((a,b)=>a.name.localeCompare(b.name,undefined,{sensitivity:'base'}))})); return saved },
   async deleteAssembly(assemblyId) { await deleteAssembly(assemblyId); set((state)=>({assemblies:state.assemblies.filter((item)=>item.id!==assemblyId)})) },
    applySheetGroup(changes) { return commitSheetGroup(changes) },
@@ -291,8 +370,9 @@ export const useWorkspaceStore = create((set, get) => {
       assertNoReportWrite()
       reportWriteInProgress = true
       try {
-      const current = get()
-      if (!current.project || current.project.id !== project.id) throw new Error('The active project changed before the Report edit could be saved.')
+       const current = get()
+       if (!current.project || current.project.id !== project.id) throw new Error('The active project changed before the Report edit could be saved.')
+       assertCostDraft(current.project)
       const assertExpectedBase = (state) => {
         if (!expectedBase || expectedBase.projectId !== project.id || !Array.isArray(expectedBase.sheets)
           || JSON.stringify(state.project?.unassignedItems ?? []) !== JSON.stringify(expectedBase.unassignedItems ?? [])) {
@@ -345,16 +425,33 @@ export const useWorkspaceStore = create((set, get) => {
       assertNoReportWrite()
      return true
    },
-    deleteRows(sheetId, rowIds) {
+      deleteRows(sheetId, rowIds) {
       const sheet = get().sheets.find((item) => item.id === sheetId)
       if (!sheet) throw new Error('The worksheet is no longer available.')
       const intent = createSheetRowDeletionIntent(sheet, rowIds)
       const removing = new Set(rowIds)
       get().mutateSheet(sheetId, (draft) => { draft.rows = draft.rows.filter((row) => !removing.has(row.id)) }, intent, rowIds)
     },
-     mutateSheet(sheetId, mutation, deletionIntent, removedRowIds) {
+    updateSheetView(sheetId, mutation) {
       assertNoReportWrite()
-     const state = get()
+      const state = get()
+      assertCostDraft(state.project)
+      const sheet = state.sheets.find((item) => item.id === sheetId)
+      if (!sheet) return false
+      const data = clone(sheet.data)
+      mutation(data)
+      const errors = validateWorksheet(data)
+      if (errors.length) throw new Error(errors[0])
+      if (JSON.stringify(data) === JSON.stringify(sheet.data)) return true
+      const nextSheet = { ...sheet, data }
+      set({ sheets: state.sheets.map((item) => item.id === sheetId ? nextSheet : item) })
+      saveCoordinator.schedule(nextSheet)
+      return true
+    },
+      mutateSheet(sheetId, mutation, deletionIntent, removedRowIds) {
+       assertNoReportWrite()
+      const state = get()
+      assertCostDraft(state.project)
      const sheet = state.sheets.find((item) => item.id === sheetId)
      if (!sheet) return
       const before = clone(sheet.data)
@@ -366,22 +463,28 @@ export const useWorkspaceStore = create((set, get) => {
      const errors = validateWorksheet(draft)
      if (errors.length) throw new Error(errors[0])
      if (JSON.stringify(before) === JSON.stringify(draft)) return
-      const history = [...(state.histories[sheetId]?.undo ?? []), before]
+       const history = [...(state.histories[sheetId]?.undo ?? []), before]
       while (history.length > HISTORY_ENTRY_LIMIT || historySize(history) > HISTORY_BYTE_LIMIT) history.shift()
+       const histories = invalidateGroupedRedoFor([sheetId], { ...state.histories })
+       const groupMarkers = historyMarkersFor(sheetId)
+        groupMarkers.undo = alignHistoryMarkers([...groupMarkers.undo, null], history)
+       groupMarkers.redo = []
       const markers = deletionHistory.get(sheetId) ?? { undo: [], redo: [] }
        const beforeIds = new Set(before.rows.map((row) => row.id))
        const addedRowIds = draft.rows.filter((row) => !beforeIds.has(row.id)).map((row) => row.id)
-       markers.undo = [...markers.undo, removedRowIds?.length || addedRowIds.length ? { removedRowIds: [...(removedRowIds ?? [])], addedRowIds } : null].slice(-history.length)
+        markers.undo = alignHistoryMarkers([...markers.undo, removedRowIds?.length || addedRowIds.length ? { removedRowIds: [...(removedRowIds ?? [])], addedRowIds } : null], history)
       markers.redo = []
       deletionHistory.set(sheetId, markers)
      const nextSheet = { ...sheet, data: draft }
      const dirty = new Set(state.dirtySheetIds); dirty.add(sheetId)
      const failed = new Set(state.failedSheetIds); failed.delete(sheetId)
-     set({ sheets: state.sheets.map((item) => item.id === sheetId ? nextSheet : item), histories: { ...state.histories, [sheetId]: { undo: history, redo: [] } }, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
+      histories[sheetId] = { undo: history, redo: [] }
+      set({ sheets: state.sheets.map((item) => item.id === sheetId ? nextSheet : item), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
       saveCoordinator.schedule(nextSheet, deletionIntent)
   },
-  setResourceRate(resourceKey, rate, expression = null) {
-    const state = get()
+   async setResourceRate(resourceKey, rate, expression = null) {
+     const state = get()
+    assertCostDraft(state.project)
     const candidates = state.sheets.map((sheet) => {
       const data = clone(sheet.data)
       let changed = false
@@ -396,14 +499,35 @@ export const useWorkspaceStore = create((set, get) => {
       }
       return changed ? { sheet, data } : null
     }).filter(Boolean)
-    if (!candidates.length) return
+     const hasUnassignedMatch = (state.project.unassignedItems ?? []).some((item) => (item.rows ?? []).some((row) => getProjectResourceKey(row.resource, row.unit) === resourceKey))
+     if (hasUnassignedMatch) {
+       const expectedRows = buildResourceScenarioPreview(state.sheets, {}, state.project.unassignedItems ?? []).expectedRows
+       await get().flushProject(state.project.id)
+       const saved = await applyProjectResourceRates(state.project.id, [{ key: resourceKey, rate, expression }], expectedRows)
+       set({ project: saved.project, sheets: saved.sheets, dirtySheetIds: [], failedSheetIds: [], saveStatus: 'Saved', histories: {} })
+       for (const sheet of state.sheets) clearGroupedHistoryFor(sheet.id)
+       reportOperations.undo = []; reportOperations.redo = []
+       set({ reportUndoCount: 0, reportRedoCount: 0 })
+       return
+     }
+     if (!candidates.length) return
     commitSheetGroup(candidates.map(({sheet,data})=>({sheetId:sheet.id,data})))
   },
-  applyResourceScenario(projectId, changes, expectedRows) {
+   async applyResourceScenario(projectId, changes, expectedRows) {
     const state = get()
+    assertCostDraft(state.project)
     if (!state.project || state.project.id !== projectId) throw new Error('The active project changed before the scenario could be applied.')
     if (!Array.isArray(changes) || !changes.length) throw new Error('Add at least one valid resource rate before applying this scenario.')
-    if (!Array.isArray(expectedRows) || !areScenarioRowsCurrent(state.sheets, expectedRows, changes.map((change) => change.key))) throw new Error('Project costs changed; refresh the preview and confirm again.')
+     if (!Array.isArray(expectedRows) || !areScenarioRowsCurrent(state.sheets, expectedRows, changes.map((change) => change.key), state.project.unassignedItems ?? [])) throw new Error('Project costs changed; refresh the preview and confirm again.')
+     if ((state.project.unassignedItems ?? []).some((item) => (item.rows ?? []).some((row) => changes.some((change) => getProjectResourceKey(row.resource, row.unit) === change.key)))) {
+       await get().flushProject(projectId)
+       const saved = await applyProjectResourceRates(projectId, changes, expectedRows)
+       set({ project: saved.project, sheets: saved.sheets, dirtySheetIds: [], failedSheetIds: [], saveStatus: 'Saved', histories: {} })
+       for (const sheet of state.sheets) clearGroupedHistoryFor(sheet.id)
+       reportOperations.undo = []; reportOperations.redo = []
+       set({ reportUndoCount: 0, reportRedoCount: 0 })
+       return { rowCount: changes.reduce((sum, change) => sum + expectedRows.filter((row) => getProjectResourceKey(row.resource, row.unit) === change.key).length, 0), sheetCount: state.sheets.filter((sheet) => sheet.data.rows.some((row) => changes.some((change) => getProjectResourceKey(row.resource, row.unit) === change.key))).length, resourceCount: changes.length }
+     }
     const changesByKey = new Map(changes.map((change) => [change.key, change]))
     const candidates = state.sheets.map((sheet) => {
       const data = clone(sheet.data)
@@ -425,23 +549,45 @@ export const useWorkspaceStore = create((set, get) => {
     if (candidates.length) commitSheetGroup(candidates.map(({sheet,data})=>({sheetId:sheet.id,data})))
     return { rowCount, sheetCount, resourceCount: changes.length }
   },
-  undoSheet(sheetId) { assertNoReportWrite(); if(!applyGroupedRateHistory(sheetId,'undo'))get().applyHistory(sheetId,'undo') },
-  redoSheet(sheetId) { assertNoReportWrite(); if(!applyGroupedRateHistory(sheetId,'redo'))get().applyHistory(sheetId,'redo') },
-    applyHistory(sheetId, direction) {
+    undoSheet(sheetId) {
       assertNoReportWrite()
-     const state = get()
+      const result = applyGroupedRateHistory(sheetId, 'undo')
+      if (result !== 'not-applicable') return result
+      const beforeCount = get().histories[sheetId]?.undo.length ?? 0
+      get().applyHistory(sheetId, 'undo')
+      return beforeCount > (get().histories[sheetId]?.undo.length ?? 0) ? 'applied' : 'not-applicable'
+    },
+    redoSheet(sheetId) {
+      assertNoReportWrite()
+      const result = applyGroupedRateHistory(sheetId, 'redo')
+      if (result !== 'not-applicable') return result
+      const beforeCount = get().histories[sheetId]?.redo.length ?? 0
+      get().applyHistory(sheetId, 'redo')
+      return beforeCount > (get().histories[sheetId]?.redo.length ?? 0) ? 'applied' : 'not-applicable'
+    },
+    applyHistory(sheetId, direction) {
+       assertNoReportWrite()
+      const state = get()
+      assertCostDraft(state.project)
      const sheet = state.sheets.find((item) => item.id === sheetId)
-     const history = state.histories[sheetId] ?? { undo: [], redo: [] }
-     const source = direction === 'undo' ? 'undo' : 'redo'
-     const target = direction === 'undo' ? 'redo' : 'undo'
-     if (!sheet || !history[source].length) return
-     const snapshot = clone(history[source][history[source].length - 1])
+      const history = state.histories[sheetId] ?? { undo: [], redo: [] }
+      const source = direction === 'undo' ? 'undo' : 'redo'
+      const target = direction === 'undo' ? 'redo' : 'undo'
+      if (!sheet || !history[source].length) return
+      if (historyMarkersFor(sheetId)[source].at(-1)) return 'blocked'
+      const snapshot = clone(history[source][history[source].length - 1])
+      snapshot.filters = clone(sheet.data.filters ?? {})
+      snapshot.sort = clone(sheet.data.sort ?? null)
      const errors = validateWorksheet(snapshot)
      if (errors.length) throw new Error(errors[0])
      const current = clone(sheet.data)
      const nextStack = [...history[source].slice(0, -1)]
-     const opposite = [...history[target], current]
-     while (opposite.length > HISTORY_ENTRY_LIMIT || historySize(opposite) > HISTORY_BYTE_LIMIT) opposite.shift()
+      const opposite = [...history[target], current]
+      while (opposite.length > HISTORY_ENTRY_LIMIT || historySize(opposite) > HISTORY_BYTE_LIMIT) opposite.shift()
+       const groupMarkers = historyMarkersFor(sheetId)
+       const movedGroup = groupMarkers[source].pop() ?? null
+       groupMarkers[target].push(movedGroup)
+       while (groupMarkers[target].length > opposite.length) groupMarkers[target].shift()
       const nextSheet = { ...sheet, data: snapshot }
       const markers = deletionHistory.get(sheetId) ?? { undo: [], redo: [] }
        const moved = markers[source].pop() ?? null

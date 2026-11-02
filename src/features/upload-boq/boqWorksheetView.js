@@ -166,7 +166,8 @@ export function rowMatchesColumnFilters(worksheet, liveCells, rowNumber, filters
     if (['gt', 'gte', 'lt', 'lte', 'between'].includes(condition)) {
       const value = Number(text.replace(/,/g, '')), first = Number(String(filter.conditionValue).replace(/,/g, '')), second = Number(String(filter.conditionValue2).replace(/,/g, ''))
       if (!text.trim() || !Number.isFinite(value) || !Number.isFinite(first) || condition === 'between' && !Number.isFinite(second)) return false
-      if (condition === 'gt' && !(value > first) || condition === 'gte' && !(value >= first) || condition === 'lt' && !(value < first) || condition === 'lte' && !(value <= first) || condition === 'between' && !(value >= first && value <= second)) return false
+      const lower = Math.min(first, second), upper = Math.max(first, second)
+      if (condition === 'gt' && !(value > first) || condition === 'gte' && !(value >= first) || condition === 'lt' && !(value < first) || condition === 'lte' && !(value <= first) || condition === 'between' && !(value >= lower && value <= upper)) return false
     }
   }
   return true

@@ -90,6 +90,13 @@ test('aggregates project resource total cost across sheets, honoring row overrid
   assert.equal(glass.projectTotalCost, 3530)
 })
 
+test('includes unassigned project rows in resource totals and preserves item references', () => {
+  const groups = summarizeProjectResources([], [{ id: 'unassigned-1', rows: [row('row-1', { rate: 100, cqbi: 1, cr: 1, boqQty: 10 })] }])
+  assert.equal(groups[0].totalCost, 1000)
+  assert.equal(groups[0].lineCount, 1)
+  assert.deepEqual(groups[0].references, [{ itemId: 'unassigned-1', rowId: 'row-1' }])
+})
+
 test('preserves calculated zero costs and leaves percentages blank for a zero-cost project', () => {
   const groups = summarizeProjectResources([sheet('zero', [
     row('zero', { override: 0 }),

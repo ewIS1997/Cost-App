@@ -51,22 +51,22 @@ export function prepareBoqPricedExport(workbook, metadata, pricingPlan) {
     if (!reference || ['workbookId', 'worksheetIndex', 'worksheetName', 'excelRow', 'originalCodeCellText', 'importBoqQty'].some((key) => item[key] !== reference[key])) {
       entry.exportStatus = 'conflict'; entry.exportIssues.push('Pricing item does not match its saved source reference.'); return entry
     }
-    if (item.status !== 'priced') return entry
-    if (typeof item.sellingUnitPrice !== 'number' || !Number.isFinite(item.sellingUnitPrice)
-      || typeof item.sellingTotalAmount !== 'number' || !Number.isFinite(item.sellingTotalAmount)) {
-      entry.exportStatus = 'conflict'
-      entry.exportIssues.push('Calculated Rate and Amount must both be finite numbers before this item can be exported.')
-      return entry
-    }
     if (!Number.isInteger(item.excelRow) || item.excelRow < metadata.firstRow || item.excelRow > metadata.lastRow) { entry.exportStatus = 'conflict'; entry.exportIssues.push('Original row is outside the selected import range.'); return entry }
-    if (!priceDestinations.length) { entry.exportStatus = 'conflict'; entry.exportIssues.push('No Rate or Amount export destination is mapped.'); return entry }
     if (risk) { entry.exportStatus = 'conflict'; entry.exportIssues.push(risk); return entry }
     const sourceCode = worksheet.getCell(`${metadata.columns.boqCode}${item.excelRow}`)
     const sourceQty = worksheet.getCell(`${metadata.columns.boqQty}${item.excelRow}`)
     const code = readBoqCodeCell(sourceCode, sourceCode.address)
     if (code.classification !== 'valid' || code.fingerprint !== reference.originalCodeCellText) { entry.exportStatus = 'conflict'; entry.exportIssues.push('Original BOQ Code cell no longer matches its saved fingerprint.'); return entry }
     if (readBoqQuantityCell(sourceQty, NUMERIC_ABSOLUTE_LIMIT).value !== reference.importBoqQty) { entry.exportStatus = 'conflict'; entry.exportIssues.push('Original BOQ Quantity cell no longer matches its imported numeric value.'); return entry }
+    const itemIsPriced = item.status === 'priced'
+    const validPrices = typeof item.sellingUnitPrice === 'number' && Number.isFinite(item.sellingUnitPrice)
+      && typeof item.sellingTotalAmount === 'number' && Number.isFinite(item.sellingTotalAmount)
+    const mayWritePrices = itemIsPriced && validPrices && priceDestinations.length > 0
+    if (itemIsPriced && !validPrices) entry.exportIssues.push('Calculated Rate and Amount must both be finite numbers before this item can be exported.')
+    if (itemIsPriced && validPrices && !priceDestinations.length) entry.exportIssues.push('No Rate or Amount export destination is mapped.')
     for (const key of destinations) {
+      if (key !== 'remark' && !mayWritePrices) continue
+      if (key === 'remark' && !itemIsPriced && !item.remark) continue
       const letter = metadata.columns[key]
       const address = cellAddress(letter, item.excelRow)
       const cell = worksheet.getCell(address)
@@ -75,22 +75,27 @@ export function prepareBoqPricedExport(workbook, metadata, pricingPlan) {
         continue
       }
       if (cell.value !== null && cell.value !== undefined && cell.value !== '') entry.overwriteWarnings.push(`${address} contains a value that will be replaced.`)
-      entry.targets.push({ key, address })
+      entry.targets.push({ key, address, ...(key === 'remark' ? { remark: item.remark ?? '' } : {}) })
     }
-    if (entry.exportIssues.length) { entry.exportStatus = 'conflict'; entry.targets = []; return entry }
-    entry.exportStatus = 'ready'
+    const priceTargets = entry.targets.filter((target) => target.key !== 'remark')
+    if (priceTargets.length !== (mayWritePrices ? priceDestinations.length : 0)) {
+      entry.targets = entry.targets.filter((target) => target.key === 'remark')
+    }
+    entry.priceReady = mayWritePrices && priceTargets.length === priceDestinations.length
+    entry.remarkReady = entry.targets.some((target) => target.key === 'remark')
+    entry.exportStatus = entry.priceReady ? 'ready' : entry.remarkReady ? 'remark-only' : entry.exportIssues.length && itemIsPriced ? 'conflict' : item.status
     return entry
   })
   const targetAddresses = new Map()
-  for (const entry of entries) if (entry.exportStatus === 'ready') for (const target of entry.targets) {
+  for (const entry of entries) for (const target of entry.targets) {
     const other = targetAddresses.get(target.address)
     if (other) for (const participant of [entry, other]) {
-      participant.exportStatus = 'conflict'; participant.exportIssues.push(`Duplicate target cell ${target.address}.`); participant.targets = []
+      participant.exportIssues.push(`Duplicate target cell ${target.address}.`)
+      participant.targets = participant.targets.filter((candidate) => candidate.address !== target.address)
     }
     else targetAddresses.set(target.address, entry)
   }
-  const ready = entries.filter((entry) => entry.exportStatus === 'ready')
-  return { entries, readyCount: ready.length, pricedCount: entries.filter((entry) => entry.status === 'priced').length, conflictCount: entries.filter((entry) => entry.exportStatus === 'conflict').length, missingReferenceCount: entries.filter((entry) => entry.status === 'missing-reference').length, unmapped: ['rate', 'totalAmount', 'remark'].filter((key) => !metadata.columns?.[key]), overwrites: ready.flatMap((entry) => entry.overwriteWarnings), partial: ready.length < entries.length }
+  return summarizeExportPlan({ entries, pricedCount: entries.filter((entry) => entry.status === 'priced').length, conflictCount: entries.filter((entry) => entry.exportStatus === 'conflict').length, missingReferenceCount: entries.filter((entry) => entry.status === 'missing-reference').length, unmapped: ['rate', 'totalAmount', 'remark'].filter((key) => !metadata.columns?.[key]) })
 }
 
 export async function haveSameBlobBytes(left, right) {
@@ -101,15 +106,21 @@ export async function haveSameBlobBytes(left, right) {
 }
 
 function summarizeExportPlan(plan) {
-  const ready = plan.entries.filter((entry) => entry.exportStatus === 'ready')
+  const ready = plan.entries.filter((entry) => entry.priceReady || entry.exportStatus === 'ready')
+  const withWrites = plan.entries.filter((entry) => entry.targets.length)
+  const remarkCount = plan.entries.filter((entry) => entry.targets.some((target) => target.key === 'remark')).length
   return {
     ...plan,
     readyCount: ready.length,
+    remarkCount,
+    remarkOnlyCount: plan.entries.filter((entry) => !(entry.priceReady || entry.exportStatus === 'ready') && entry.targets.some((target) => target.key === 'remark')).length,
+    writeCount: withWrites.length,
+    targetCount: withWrites.reduce((count, entry) => count + entry.targets.length, 0),
     pricedCount: plan.entries.filter((entry) => entry.status === 'priced').length,
-    conflictCount: plan.entries.filter((entry) => entry.exportStatus === 'conflict').length,
+    conflictCount: plan.entries.filter((entry) => entry.exportStatus === 'conflict' || entry.exportIssues.length > 0).length,
     missingReferenceCount: plan.entries.filter((entry) => entry.exportStatus === 'missing-reference').length,
-    overwrites: ready.flatMap((entry) => entry.overwriteWarnings),
-    partial: ready.length < plan.entries.length,
+    overwrites: withWrites.flatMap((entry) => entry.overwriteWarnings),
+    partial: withWrites.length < plan.entries.length,
   }
 }
 
@@ -117,10 +128,16 @@ export function applyArchiveTargetIssues(plan, targetIssues) {
   if (!targetIssues.length) return summarizeExportPlan(plan)
   const issuesByAddress = new Map(targetIssues.map((issue) => [issue.address, issue.message]))
   const entries = plan.entries.map((entry) => {
-    if (entry.exportStatus !== 'ready') return entry
     const issues = entry.targets.map((target) => issuesByAddress.get(target.address)).filter(Boolean)
     if (!issues.length) return entry
-    return { ...entry, exportStatus: 'conflict', exportIssues: [...entry.exportIssues, ...issues], overwriteWarnings: [], targets: [] }
+    const affected = entry.targets.filter((target) => issuesByAddress.has(target.address))
+    const priceIssue = affected.some((target) => target.key !== 'remark')
+    const targets = entry.targets.filter((target) => !issuesByAddress.has(target.address) && !(priceIssue && target.key !== 'remark'))
+    const overwriteWarnings = entry.overwriteWarnings.filter((warning) => targets.some((target) => warning.startsWith(`${target.address} `)))
+    const wasPriceReady = entry.priceReady || entry.exportStatus === 'ready'
+    const priceReady = wasPriceReady && targets.some((target) => target.key !== 'remark') && targets.filter((target) => target.key !== 'remark').length === entry.targets.filter((target) => target.key !== 'remark').length
+    const remarkReady = targets.some((target) => target.key === 'remark')
+    return { ...entry, priceReady, remarkReady, exportStatus: priceReady ? 'ready' : remarkReady ? 'remark-only' : 'conflict', exportIssues: [...entry.exportIssues, ...issues], overwriteWarnings, targets }
   })
   return summarizeExportPlan({ ...plan, entries })
 }
@@ -136,7 +153,7 @@ export async function inspectBoqPricedExport(originalBlob, metadata, pricingPlan
 export async function buildBoqPricedWorkbook(originalBlob, metadata, pricingPlan) {
   if (!(originalBlob instanceof Blob)) throw new Error('The saved original BOQ file is unavailable.')
   const exportPlan = await inspectBoqPricedExport(originalBlob, metadata, pricingPlan)
-  if (!exportPlan.readyCount) throw new Error('No safely priced items have mapped price destinations. No workbook was downloaded.')
+  if (!exportPlan.targetCount) throw new Error('No safely mapped prices or remarks can be exported. No workbook was downloaded.')
   const archive = await createPatchedBoqArchive(originalBlob, metadata, exportPlan)
   return { ...archive, exportPlan }
 }

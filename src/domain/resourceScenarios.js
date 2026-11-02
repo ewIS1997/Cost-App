@@ -16,17 +16,18 @@ export function validateScenarioName(name, scenarios = [], editingId = null) {
   return null
 }
 
-function resourceMap(sheets) {
+function resourceMap(sheets, unassignedItems = []) {
   const map = new Map()
-  for (const sheet of sheets) for (const row of sheet.data?.rows ?? []) {
+  const rows = [...sheets.flatMap((sheet) => (sheet.data?.rows ?? []).map((row) => ({ row }))), ...unassignedItems.flatMap((item) => (item.rows ?? []).map((row) => ({ row })))]
+  for (const { row } of rows) {
     const key = getProjectResourceKey(row.resource, row.unit)
     if (key && !map.has(key)) map.set(key, { name: String(row.resource ?? '').trim(), unit: String(row.unit ?? '').trim() })
   }
   return map
 }
 
-const rowSnapshot = (sheet, row) => ({
-  sheetId: sheet.id,
+const rowSnapshot = (location, row) => ({
+  ...(location.sheetId ? { sheetId: location.sheetId } : { itemId: location.itemId }),
   rowId: row.id,
   resource: row.resource,
   unit: row.unit,
@@ -38,8 +39,8 @@ const rowSnapshot = (sheet, row) => ({
   override: row.override,
 })
 
-export function buildResourceScenarioPreview(sheets = [], rates = {}) {
-  const resources = resourceMap(sheets)
+export function buildResourceScenarioPreview(sheets = [], rates = {}, unassignedItems = []) {
+  const resources = resourceMap(sheets, unassignedItems)
   const parsedRates = {}
   const errors = {}
   for (const [key, text] of Object.entries(rates)) {
@@ -57,6 +58,7 @@ export function buildResourceScenarioPreview(sheets = [], rates = {}) {
     currentRates: new Set(),
     rowCount: 0,
     sheetIds: new Set(),
+    unassignedRowCount: 0,
     impact: 0,
     comparableRows: 0,
     newlyPricedRows: 0,
@@ -72,9 +74,14 @@ export function buildResourceScenarioPreview(sheets = [], rates = {}) {
   let incompleteRows = 0
   let projectRows = 0
   const expectedRows = []
-  for (const sheet of sheets) for (const row of sheet.data?.rows ?? []) {
+  const locations = [
+    ...sheets.flatMap((sheet) => (sheet.data?.rows ?? []).map((row) => ({ sheetId: sheet.id, row }))),
+    ...unassignedItems.flatMap((item) => (item.rows ?? []).map((row) => ({ itemId: item.id, row }))),
+  ]
+  for (const location of locations) {
+    const { row } = location
     projectRows++
-    expectedRows.push(rowSnapshot(sheet, row))
+    expectedRows.push(rowSnapshot(location, row))
     const current = getTotalCost(row)
     if (current !== null) currentKnownCost += current
     const item = itemByKey.get(getProjectResourceKey(row.resource, row.unit))
@@ -93,9 +100,10 @@ export function buildResourceScenarioPreview(sheets = [], rates = {}) {
     }
     if (item) {
       item.rowCount++
-      item.sheetIds.add(sheet.id)
+      if (location.sheetId) item.sheetIds.add(location.sheetId)
+      else item.unassignedRowCount++
       if (typeof row.rate === 'number' && Number.isFinite(row.rate)) item.currentRates.add(row.rate)
-      item.snapshots.push(rowSnapshot(sheet, row))
+      item.snapshots.push(rowSnapshot(location, row))
     }
   }
   return {
@@ -227,19 +235,40 @@ export function validateScenarioCollection(scenarios) {
     && new Set(scenarios.map((scenario) => scenario.name.trim().toLocaleLowerCase())).size === scenarios.length
 }
 
-export function areScenarioRowsCurrent(sheets, expectedRows, resourceKeys = []) {
+export function validateScenarioDecisions(records) {
+  if (!Array.isArray(records) || records.length > RESOURCE_SCENARIO_DECISION_LIMIT) return false
+  const ids = new Set()
+  return records.every((record) => {
+    if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.id !== 'string' || !record.id || ids.has(record.id)
+      || typeof record.scenarioId !== 'string' || !record.scenarioId || typeof record.scenarioName !== 'string'
+      || typeof record.reason !== 'string' || !Number.isFinite(Date.parse(record.appliedAt)) || !Array.isArray(record.resources)) return false
+    ids.add(record.id)
+    return record.resources.every((resource) => resource && typeof resource === 'object' && typeof resource.key === 'string'
+      && typeof resource.name === 'string' && Array.isArray(resource.previousRates)
+      && resource.previousRates.every((rate) => rate === null || (typeof rate === 'number' && Number.isFinite(rate)))
+      && typeof resource.rate === 'number' && Number.isFinite(resource.rate)
+      && (resource.expression == null || typeof resource.expression === 'string'))
+  })
+}
+
+export function areScenarioRowsCurrent(sheets, expectedRows, resourceKeys = [], unassignedItems = []) {
   const actual = new Map()
   const actualCounts = new Map(resourceKeys.map((key) => [key, 0]))
-  for (const sheet of sheets) for (const row of sheet.data?.rows ?? []) {
+  const locations = [
+    ...sheets.flatMap((sheet) => (sheet.data?.rows ?? []).map((row) => ({ sheetId: sheet.id, row }))),
+    ...unassignedItems.flatMap((item) => (item.rows ?? []).map((row) => ({ itemId: item.id, row }))),
+  ]
+  for (const { sheetId, itemId, row } of locations) {
     const key = getProjectResourceKey(row.resource, row.unit)
     if (actualCounts.has(key)) actualCounts.set(key, actualCounts.get(key) + 1)
-    actual.set(`${sheet.id}:${row.id}`, rowSnapshot(sheet, row))
+    actual.set(`${sheetId ? `sheet:${sheetId}` : `item:${itemId}`}:${row.id}`, rowSnapshot({ sheetId, itemId }, row))
   }
   const expectedCounts = new Map(resourceKeys.map((key) => [key, 0]))
   for (const snapshot of expectedRows) {
     const key = getProjectResourceKey(snapshot.resource, snapshot.unit)
     if (expectedCounts.has(key)) expectedCounts.set(key, expectedCounts.get(key) + 1)
-    if (JSON.stringify(actual.get(`${snapshot.sheetId}:${snapshot.rowId}`)) !== JSON.stringify(snapshot)) return false
+    const locationKey = `${snapshot.sheetId ? `sheet:${snapshot.sheetId}` : `item:${snapshot.itemId}`}:${snapshot.rowId}`
+    if (JSON.stringify(actual.get(locationKey)) !== JSON.stringify(snapshot)) return false
   }
   return resourceKeys.every((key) => actualCounts.get(key) === expectedCounts.get(key))
 }

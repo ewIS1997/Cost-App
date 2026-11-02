@@ -8,11 +8,14 @@ export function getProjectResourceKey(resource, unit) {
   return JSON.stringify([name, clean(unit).toLocaleLowerCase()])
 }
 
-export function summarizeProjectResources(sheets = []) {
+export function summarizeProjectResources(sheets = [], unassignedItems = []) {
   const groups = new Map()
   const orderedSheets = [...sheets].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
-  for (const sheet of orderedSheets) {
-    for (const row of sheet.data?.rows ?? []) {
+  const locations = [
+    ...orderedSheets.flatMap((sheet) => (sheet.data?.rows ?? []).map((row) => ({ row, reference: { sheetId: sheet.id, rowId: row.id } }))),
+    ...unassignedItems.flatMap((item) => (item.rows ?? []).map((row) => ({ row, reference: { itemId: item.id, rowId: row.id } }))),
+  ]
+  for (const { row, reference } of locations) {
       const key = getProjectResourceKey(row.resource, row.unit)
       if (!key) continue
       if (!groups.has(key)) groups.set(key, {
@@ -22,7 +25,7 @@ export function summarizeProjectResources(sheets = []) {
       })
       const group = groups.get(key)
       group.lineCount++
-      group.references.push({ sheetId: sheet.id, rowId: row.id })
+      group.references.push(reference)
         if (typeof row.rate === 'number' && Number.isFinite(row.rate)) group.rates.add(row.rate)
         else group.blankRateLines++
         group.rateExpressions.add(row.expressions?.rate ?? null)
@@ -35,7 +38,6 @@ export function summarizeProjectResources(sheets = []) {
         if (Number.isFinite(amount)) group.quantity += amount
         else group.incompleteQuantityLines++
       } else group.incompleteQuantityLines++
-    }
   }
   const summarized = [...groups.values()].map((group) => {
     const rates = [...group.rates]
