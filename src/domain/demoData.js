@@ -58,7 +58,7 @@ export function createDemoSheets(projectId, timestamp) {
     data: worksheet([
       line('M.01', 'Main distribution board, complete', 'nr', 1, 1, 980, { boqQty: 1 }),
       line('M.02', 'PVC conduit and wiring to lighting points', 'point', 1, 1, 28, { boqQty: 48 }),
-      line('M.03', 'LED panel light, supply and installation', 'nr', 1, 1, 72, { boqQty: 28, override: 0, remark: 'Client-supplied fittings; zero cost retained to demonstrate valid zero override.' }),
+      line('M.03', 'LED panel light, supply and installation', 'nr', 1, 1, 0, { boqQty: 28, remark: 'Client-supplied fittings; zero rate demonstrates valid zero cost.' }),
       line('M.04', 'External LED security light', 'nr', 1, 1, 64, { boqQty: 8 }),
       line('M.05', 'Twin socket outlet, wired and installed', 'nr', 1, 1, 39, { boqQty: 32 }),
       line('M.06', 'Earthing and bonding installation', 'item', 1, 1, 420, { boqQty: 1 }),
@@ -84,7 +84,7 @@ export function createDemoSheets(projectId, timestamp) {
       line('PR.06', 'Health, safety and environmental provision', 'month', 1, 1, 195, { boqQty: 8 }),
       line('PR.07', 'Contractor all-risk insurance', 'item', 1, 1, 1850, { boqQty: 1, remark: 'Provisional allowance; obtain insurer quotation before tender.' }),
       line('PR.08', 'Testing, handover documents and as-built drawings', 'item', 1, 1, 780, { boqQty: 1 }),
-      line('PR.09', 'Weather protection and temporary works allowance', 'item', 1, 1, 900, { boqQty: 1, override: 1100, remark: 'Estimator override applied to provisional allowance; confirm after construction sequence review.' }),
+      line('PR.09', 'Weather protection and temporary works allowance', 'item', 1, 1, 900, { boqQty: 1, remark: 'Provisional allowance; confirm after construction sequence review.' }),
       line('PR.10', 'Final cleaning and practical completion', 'item', 1, 1, 560, { boqQty: null, remark: 'Confirm duration and extent of handover cleaning; quantity intentionally left blank.' }),
     ]),
   }

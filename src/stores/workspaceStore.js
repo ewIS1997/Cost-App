@@ -2,15 +2,18 @@
 import { create } from 'zustand'
 import { HISTORY_BYTE_LIMIT, HISTORY_ENTRY_LIMIT, SHEET_NAME_LIMIT } from '../domain/constants.js'
 import { validateWorksheet } from '../domain/validation.js'
-import { getProjectResourceKey } from '../domain/projectResources.js'
+import { getProjectResourceKey, summarizeProjectResources } from '../domain/projectResources.js'
 import { updateWorksheetRowRate } from '../domain/worksheetRates.js'
 import { areScenarioRowsCurrent, buildResourceScenarioPreview } from '../domain/resourceScenarios.js'
 import { reconcileReportRemarks } from '../domain/reportRemarks.js'
 import { reconcileReportDescriptions } from '../domain/reportDescriptions.js'
 import { reconcileReportItemText as reconcileItemText } from '../domain/reportItemText.js'
 import { assertCostDraft } from '../domain/costRevisions.js'
+import { assertReportMutationBase, createReportMutationBase } from '../domain/reportMutationBase.js'
 import { createId } from '../domain/normalization.js'
-import { applyProjectResourceRates, createAssembly, createSheet, createSheetRowDeletionIntent, deleteAssembly, deleteSheet, duplicateSheet, loadProjectWithSheets, readSettings, renameAssembly, renameSheet, saveProjectMetadata, saveCoordinator, saveReportTableChanges } from '../database/repositories.js'
+import { reconcileProjectBoqCategories, reconcileSheetBoqCategories } from '../domain/boqCategories.js'
+import { applyProjectResourceRates, createAssembly, createSheet, createSheetRowDeletionIntent, deleteAssembly, deleteSheet, duplicateSheet, loadProjectWithSheets, readSettings, renameAssembly, renameSheet, renameProjectResource, saveProjectMetadata, saveProjectResourceCategories, saveProjectResourceCategoryDefinition, saveProjectCostSheetAdjustments, saveProjectCostSheetPresentation, saveBoqCategoryChange, saveCoordinator, saveReportTableChanges } from '../database/repositories.js'
+import { flushResourceScenarioDocument } from '../database/resourceScenarioRepository.js'
 
 const clone = (value) => structuredClone(value)
 const uniqueSheetName = (sheets, base) => {
@@ -128,7 +131,8 @@ export const useWorkspaceStore = create((set, get) => {
       dirty.add(sheet.id); failed.delete(sheet.id)
     }
     rateOperations.undo.push({ id: groupId, changes: prepared.map(({ before, sheet }) => ({ sheetId: sheet.id, before, after: clone(sheet.data) })) })
-    set({ sheets: current.sheets.map((item) => prepared.find((change) => change.sheet.id === item.id)?.sheet ?? item), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
+     const boqCategoryAssignments = prepared.reduce((assignments, change) => reconcileSheetBoqCategories(assignments, change.sheet.id, change.before.rows, change.sheet.data.rows), current.project.boqCategoryAssignments ?? {})
+     set({ project: { ...current.project, boqCategoryAssignments }, sheets: current.sheets.map((item) => prepared.find((change) => change.sheet.id === item.id)?.sheet ?? item), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
     const affectedIds = prepared.map(({ sheet }) => sheet.id)
     saveCoordinator.saveGroup(() => {
       const latest = get().sheets
@@ -188,7 +192,8 @@ export const useWorkspaceStore = create((set, get) => {
       groupMarkers[direction === 'undo' ? 'redo' : 'undo'].push(groupMarkers[direction === 'undo' ? 'undo' : 'redo'].pop() ?? null)
       dirty.add(change.sheetId); failed.delete(change.sheetId)
     }
-    set({ sheets: state.sheets.map((sheet) => { const change = changes.find((item) => item.sheetId === sheet.id); return change ? { ...sheet, data: change.data } : sheet }), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
+     const boqCategoryAssignments = changes.reduce((assignments, change) => reconcileSheetBoqCategories(assignments, change.sheetId, state.sheets.find((sheet) => sheet.id === change.sheetId).data.rows, change.data.rows), state.project.boqCategoryAssignments ?? {})
+     set({ project: { ...state.project, boqCategoryAssignments }, sheets: state.sheets.map((sheet) => { const change = changes.find((item) => item.sheetId === sheet.id); return change ? { ...sheet, data: change.data } : sheet }), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
     source.splice(operationIndex, 1); target.push(operation)
     const affectedIds = changes.map((change) => change.sheetId)
     saveCoordinator.saveGroup(() => {
@@ -206,29 +211,45 @@ export const useWorkspaceStore = create((set, get) => {
     assertCostDraft(get().project)
     reportWriteInProgress = true
     try {
-    const source = direction === 'undo' ? reportOperations.undo : reportOperations.redo
-    const target = direction === 'undo' ? reportOperations.redo : reportOperations.undo
-    const operation = source.at(-1)
-    if (!operation) return false
-    const expected = direction === 'undo' ? operation.after : operation.before
-    const replacement = direction === 'undo' ? operation.before : operation.after
-    const current = get()
-    if (current.project?.id !== expected.project.id || JSON.stringify(current.project.unassignedItems ?? []) !== JSON.stringify(expected.project.unassignedItems ?? [])) return false
-    const expectedById = new Map(expected.sheets.map((sheet) => [sheet.id, sheet]))
-    if (expected.sheets.some((sheet) => JSON.stringify(current.sheets.find((item) => item.id === sheet.id)?.data) !== JSON.stringify(sheet.data))) return false
-    const replacementProject = { ...current.project, unassignedItems: clone(replacement.project.unassignedItems ?? []) }
-    const replacementSheets = replacement.sheets.map((snapshot) => {
-      const currentSheet = current.sheets.find((sheet) => sheet.id === snapshot.id)
-      return currentSheet ? { ...currentSheet, data: clone(snapshot.data) } : snapshot
-    })
-    const moves = direction === 'undo' ? operation.after.attachmentMoves.map((move) => ({ fromSheetId: move.toSheetId, fromCode: move.toCode, toSheetId: move.fromSheetId, toCode: move.fromCode, rowIds: move.rowIds })) : operation.after.attachmentMoves
-    await get().flushProject(current.project.id)
-    await saveReportTableChanges({ project: replacementProject, sheets: replacementSheets.filter((sheet) => expectedById.has(sheet.id)), attachmentMoves: moves })
-    const replacementsById = new Map(replacementSheets.map((sheet) => [sheet.id, sheet]))
-    set({ project: replacementProject, sheets: current.sheets.map((sheet) => replacementsById.get(sheet.id) ?? sheet), saveStatus: 'Saved' })
-    source.pop(); target.push(operation)
-    set({ reportUndoCount: reportOperations.undo.length, reportRedoCount: reportOperations.redo.length })
-    return true
+      const source = direction === 'undo' ? reportOperations.undo : reportOperations.redo
+      const target = direction === 'undo' ? reportOperations.redo : reportOperations.undo
+      const operation = source.at(-1)
+      if (!operation) return false
+      const expected = direction === 'undo' ? operation.after : operation.before
+      const replacement = direction === 'undo' ? operation.before : operation.after
+      const current = get()
+      if (current.project?.id !== expected.project.id || JSON.stringify(current.project.unassignedItems ?? []) !== JSON.stringify(expected.project.unassignedItems ?? []) || JSON.stringify(current.project.boqCategoryAssignments ?? {}) !== JSON.stringify(expected.project.boqCategoryAssignments ?? {})) return false
+      const expectedById = new Map(expected.sheets.map((sheet) => [sheet.id, sheet]))
+      if (expected.sheets.some((sheet) => JSON.stringify(current.sheets.find((item) => item.id === sheet.id)?.data) !== JSON.stringify(sheet.data))) return false
+
+      // History restores replace content too: protect them with the same durable
+      // baseline as new Reports edits, not only the in-memory checks above.
+      const expectedBase = createReportMutationBase(current.project, current.sheets)
+      await get().flushProject(current.project.id)
+      const latestBefore = get()
+      assertReportMutationBase(latestBefore.project, latestBefore.sheets, expectedBase)
+      assertCostDraft(latestBefore.project)
+      if (JSON.stringify(latestBefore.project.boqCategoryAssignments ?? {}) !== JSON.stringify(expected.project.boqCategoryAssignments ?? {})) return false
+      const replacementProject = { ...latestBefore.project, unassignedItems: clone(replacement.project.unassignedItems ?? []), boqCategoryAssignments: clone(replacement.project.boqCategoryAssignments ?? {}) }
+      const replacementSheets = replacement.sheets.map((snapshot) => {
+        const currentSheet = latestBefore.sheets.find((sheet) => sheet.id === snapshot.id)
+        return { ...currentSheet, data: clone(snapshot.data) }
+      })
+      const moves = direction === 'undo' ? operation.after.attachmentMoves.map((move) => ({ fromSheetId: move.toSheetId, fromCode: move.toCode, toSheetId: move.fromSheetId, toCode: move.fromCode, rowIds: move.rowIds })) : operation.after.attachmentMoves
+      await saveReportTableChanges({ project: replacementProject, sheets: replacementSheets.filter((sheet) => expectedById.has(sheet.id)), attachmentMoves: moves, expectedBase })
+      const latest = get()
+      if (latest.project?.id !== expected.project.id) {
+        const error = new Error('The Report history edit was saved, but the active project changed. Reopen the original project to review it before retrying.')
+        error.code = 'REPORT_SAVED_REOPEN'
+        throw error
+      }
+      const replacementsById = new Map(replacementSheets.map((sheet) => [sheet.id, sheet]))
+      const nextSheets = latest.sheets.map((sheet) => replacementsById.has(sheet.id) ? { ...sheet, data: clone(replacementsById.get(sheet.id).data) } : sheet)
+      const nextProject = { ...latest.project, unassignedItems: replacementProject.unassignedItems, boqCategoryAssignments: replacementProject.boqCategoryAssignments }
+      set({ project: nextProject, sheets: nextSheets, saveStatus: 'Saved' })
+      source.pop(); target.push(operation)
+      set({ reportUndoCount: reportOperations.undo.length, reportRedoCount: reportOperations.redo.length })
+      return true
     } finally {
       reportWriteInProgress = false
     }
@@ -302,14 +323,68 @@ export const useWorkspaceStore = create((set, get) => {
      deletionHistory.delete(sheetId)
      set({ histories, reportUndoCount: 0, reportRedoCount: 0 })
    },
-  syncProject(project) { if (get().project?.id === project.id) set({ project }) },
-  async activateSheet(sheetId) {
+    syncProject(project) { if (get().project?.id === project.id) set({ project }) },
+    async changeBoqCategory(projectId, change) {
+      assertNoReportWrite()
+      if (get().project?.id !== projectId) throw new Error('The active project changed. Select the BOQ items again.')
+      await get().flushProject(projectId)
+      assertNoReportWrite()
+      const saved = await saveBoqCategoryChange(projectId, change)
+      if (get().project?.id !== projectId) throw new Error('The active project changed while saving categories.')
+      set((state) => ({ project: {
+        ...state.project,
+        boqCategoryDefinitions: saved.project.boqCategoryDefinitions,
+        boqCategoryAssignments: saved.project.boqCategoryAssignments,
+        updatedAt: saved.project.updatedAt,
+      } }))
+      return saved.categoryId
+    },
+    async createResourceCategory(projectId, name) {
+      if (get().project?.id !== projectId) throw new Error('The active project changed before the category could be saved.')
+      const saved = await saveProjectResourceCategoryDefinition(projectId, name)
+      if (get().project?.id !== projectId) throw new Error('The active project changed while the category was being saved.')
+      const nextProject = { ...get().project, resourceCategoryDefinitions: saved.resourceCategoryDefinitions, updatedAt: saved.updatedAt }
+      set({ project: nextProject })
+      return nextProject
+    },
+    async setResourceCategories(projectId, assignments) {
+     const state = get()
+     if (!state.project || state.project.id !== projectId) throw new Error('The active project changed before categories could be saved.')
+     if (!Array.isArray(assignments) || !assignments.length) return state.project
+     const availableKeys = new Set(summarizeProjectResources(state.sheets, state.project.unassignedItems ?? []).map((resource) => resource.key))
+     if (assignments.some(({ key }) => !availableKeys.has(key))) throw new Error('A selected resource is no longer available. Refresh the table and try again.')
+      const saved = await saveProjectResourceCategories(projectId, assignments)
+      if (get().project?.id !== projectId) throw new Error('The active project changed while categories were being saved.')
+      const latest = get().project
+      const nextProject = { ...latest, resourceCategories: saved.resourceCategories, updatedAt: saved.updatedAt }
+      set({ project: nextProject })
+      return nextProject
+   },
+   async renameResource(projectId, preview, resolutions, expectedRevision) {
+     assertNoReportWrite()
+     const state = get()
+     if (state.project?.id !== projectId) throw new Error('The active project changed. Reopen the rename.')
+     assertCostDraft(state.project)
+     await get().flushProject(projectId)
+     await flushResourceScenarioDocument(projectId)
+     assertNoReportWrite()
+     if (get().project?.id !== projectId) throw new Error('The active project changed. Reopen the rename.')
+     const saved = await renameProjectResource(projectId, preview, resolutions, expectedRevision)
+     if (get().project?.id !== projectId) throw new Error('The active project changed while renaming. Reload the project.')
+     const changedById = new Map(saved.sheets.map((sheet) => [sheet.id, sheet]))
+     set((current) => ({ project: saved.project, sheets: current.sheets.map((sheet) => changedById.get(sheet.id) ?? sheet) }))
+     for (const sheet of saved.sheets) get().clearSheetHistory(sheet.id)
+     return saved
+   },
+   async activateSheet(sheetId) {
     const { project, sheets } = get(); if (!project || !sheets.some((sheet) => sheet.id === sheetId)) return
     await get().guardNavigation()
     if (project.activeSheetId !== sheetId) {
       const next = { ...project, activeSheetId: sheetId }
-      await saveProjectMetadata(next)
-      set({ project: next, activeSheetId: sheetId })
+      const saved = await saveProjectMetadata(next)
+      const latest = get().project
+       const nextProject = latest?.id === project.id ? { ...saved, resourceCategories: latest.resourceCategories ?? saved.resourceCategories, resourceCategoryDefinitions: latest.resourceCategoryDefinitions ?? saved.resourceCategoryDefinitions, boqCategoryDefinitions: latest.boqCategoryDefinitions ?? saved.boqCategoryDefinitions, boqCategoryAssignments: latest.boqCategoryAssignments ?? saved.boqCategoryAssignments } : saved
+      set({ project: nextProject, activeSheetId: sheetId })
     } else set({ activeSheetId: sheetId })
   },
    async flushProject(projectId) {
@@ -373,17 +448,7 @@ export const useWorkspaceStore = create((set, get) => {
        const current = get()
        if (!current.project || current.project.id !== project.id) throw new Error('The active project changed before the Report edit could be saved.')
        assertCostDraft(current.project)
-      const assertExpectedBase = (state) => {
-        if (!expectedBase || expectedBase.projectId !== project.id || !Array.isArray(expectedBase.sheets)
-          || JSON.stringify(state.project?.unassignedItems ?? []) !== JSON.stringify(expectedBase.unassignedItems ?? [])) {
-          throw new Error('Report data changed; review the latest data and try again.')
-        }
-        const expectedById = new Map(expectedBase.sheets.map((sheet) => [sheet.id, sheet]))
-        if (expectedById.size !== expectedBase.sheets.length || expectedById.size !== state.sheets.length
-          || state.sheets.some((sheet) => JSON.stringify(expectedById.get(sheet.id)?.data) !== JSON.stringify(sheet.data))) {
-          throw new Error('Report data changed; review the latest data and try again.')
-        }
-      }
+      const assertExpectedBase = (state) => assertReportMutationBase(state.project, state.sheets, expectedBase)
       assertExpectedBase(current)
       const initialSheetData = new Map(current.sheets.map((sheet) => [sheet.id, JSON.stringify(sheet.data)]))
       await get().flushProject(project.id)
@@ -396,12 +461,19 @@ export const useWorkspaceStore = create((set, get) => {
           throw new Error('The worksheet changed while preparing this Report edit. Review the latest data and try again.')
         }
       }
-     const nextProject = { ...latestBefore.project, unassignedItems: clone(project.unassignedItems ?? []) }
-     const changedSheets = sheets.filter((sheet) => JSON.stringify(latestBefore.sheets.find((item) => item.id === sheet.id)?.data) !== JSON.stringify(sheet.data))
+      const changedSheets = sheets.filter((sheet) => JSON.stringify(latestBefore.sheets.find((item) => item.id === sheet.id)?.data) !== JSON.stringify(sheet.data))
+       const replacements = new Map(changedSheets.map((sheet) => [sheet.id, sheet]))
+       const finalSheets = latestBefore.sheets.map((sheet) => replacements.get(sheet.id) ?? sheet)
+       const boqCategoryAssignments = reconcileProjectBoqCategories(latestBefore.project.boqCategoryAssignments, latestBefore.sheets, latestBefore.project.unassignedItems, finalSheets, project.unassignedItems)
+      const nextProject = { ...latestBefore.project, unassignedItems: clone(project.unassignedItems ?? []), boqCategoryAssignments }
      const before = { project: clone(latestBefore.project), sheets: clone(changedSheets.map((sheet) => latestBefore.sheets.find((item) => item.id === sheet.id))), attachmentMoves: clone(attachmentMoves) }
-     await saveReportTableChanges({ project: nextProject, sheets: changedSheets, attachmentMoves })
-     const latest = get()
-     if (latest.project?.id !== project.id) throw new Error('The active project changed while saving the Report edit.')
+      await saveReportTableChanges({ project: nextProject, sheets: changedSheets, attachmentMoves, expectedBase })
+      const latest = get()
+      if (latest.project?.id !== project.id) {
+        const error = new Error('The Report edit was saved, but the active project changed. Reopen the original project to review it before retrying.')
+        error.code = 'REPORT_SAVED_REOPEN'
+        throw error
+      }
      const afterSheets = new Map(changedSheets.map((sheet) => [sheet.id, sheet]))
      const nextSheets = latest.sheets.map((sheet) => afterSheets.get(sheet.id) ? { ...sheet, data: clone(afterSheets.get(sheet.id).data) } : sheet)
      set({ project: nextProject, sheets: nextSheets, saveStatus: 'Saved' })
@@ -431,6 +503,26 @@ export const useWorkspaceStore = create((set, get) => {
       const intent = createSheetRowDeletionIntent(sheet, rowIds)
       const removing = new Set(rowIds)
       get().mutateSheet(sheetId, (draft) => { draft.rows = draft.rows.filter((row) => !removing.has(row.id)) }, intent, rowIds)
+    },
+    async setCostSheetAdjustments(projectId, adjustments) {
+      const state = get()
+      if (!state.project || state.project.id !== projectId) throw new Error('The active project changed before Cost Sheet adjustments could be saved.')
+      const saved = await saveProjectCostSheetAdjustments(projectId, adjustments)
+      const latest = get().project
+      if (!latest || latest.id !== projectId) throw new Error('The active project changed while Cost Sheet adjustments were being saved.')
+      const project = { ...latest, costSheetAdjustments: saved.costSheetAdjustments, updatedAt: saved.updatedAt }
+      set({ project })
+      return project
+    },
+    async setCostSheetPresentation(projectId, presentation) {
+      const state = get()
+      if (!state.project || state.project.id !== projectId) throw new Error('The active project changed before Cost Sheet presentation could be saved.')
+      const saved = await saveProjectCostSheetPresentation(projectId, presentation)
+      const latest = get().project
+      if (!latest || latest.id !== projectId) throw new Error('The active project changed while Cost Sheet presentation was being saved.')
+      const project = { ...latest, costSheetPresentation: saved.costSheetPresentation, updatedAt: saved.updatedAt }
+      set({ project })
+      return project
     },
     updateSheetView(sheetId, mutation) {
       assertNoReportWrite()
@@ -479,7 +571,8 @@ export const useWorkspaceStore = create((set, get) => {
      const dirty = new Set(state.dirtySheetIds); dirty.add(sheetId)
      const failed = new Set(state.failedSheetIds); failed.delete(sheetId)
       histories[sheetId] = { undo: history, redo: [] }
-      set({ sheets: state.sheets.map((item) => item.id === sheetId ? nextSheet : item), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
+       const boqCategoryAssignments = reconcileSheetBoqCategories(state.project.boqCategoryAssignments, sheetId, before.rows, draft.rows)
+       set({ project: { ...state.project, boqCategoryAssignments }, sheets: state.sheets.map((item) => item.id === sheetId ? nextSheet : item), histories, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
       saveCoordinator.schedule(nextSheet, deletionIntent)
   },
    async setResourceRate(resourceKey, rate, expression = null) {
@@ -597,7 +690,8 @@ export const useWorkspaceStore = create((set, get) => {
        const intent = authorizedRemovals?.length ? createSheetRowDeletionIntent(sheet, authorizedRemovals) : undefined
      const dirty = new Set(state.dirtySheetIds); dirty.add(sheetId)
      const failed = new Set(state.failedSheetIds); failed.delete(sheetId)
-     set({ sheets: state.sheets.map((item) => item.id === sheetId ? nextSheet : item), histories: { ...state.histories, [sheetId]: { [source]: nextStack, [target]: opposite } }, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
+      const boqCategoryAssignments = reconcileSheetBoqCategories(state.project.boqCategoryAssignments, sheetId, current.rows, snapshot.rows)
+      set({ project: { ...state.project, boqCategoryAssignments }, sheets: state.sheets.map((item) => item.id === sheetId ? nextSheet : item), histories: { ...state.histories, [sheetId]: { [source]: nextStack, [target]: opposite } }, dirtySheetIds: [...dirty], failedSheetIds: [...failed], saveStatus: deriveSaveStatus([...dirty], [...failed]) })
       saveCoordinator.schedule(nextSheet, intent)
   },
   })

@@ -360,3 +360,43 @@ test('scenario rate application atomically updates worksheet and unassigned rows
     await database.delete()
   }
 })
+
+test('resource fill batch applies different rates across sheets and unassigned rows, rejecting stale snapshots', async () => {
+  useWorkspaceStore.getState().clear()
+  await database.delete()
+  await database.open()
+  try {
+    const { project, sheets } = await createProjectWithFirstSheet('Filled resource rates')
+    const second = createSheetRecord(project.id, 'Second', 1)
+    const row = (id, resource, rate) => ({ ...createBlankRow(), id, resource, unit: 'pcs', cqbi: 1, cr: 1, boqQty: 2, rate })
+    await database.sheets.put({ ...sheets[0], data: { ...sheets[0].data, rows: [row('first-bolt', 'Bolt', 1), row('first-nut', 'Nut', 2)] } })
+    await database.sheets.add({ ...second, data: { ...second.data, rows: [row('second-bolt', 'Bolt', 1)] } })
+    await database.projects.put({ ...project, unassignedItems: [{ id: 'unassigned-item', boqCode: 'U-1', description: '', remark: '', attachmentCode: '', attachmentSheetId: null, rows: [{ ...row('unassigned-nut', 'Nut', 2), boqCode: 'U-1' }] }] })
+    await useWorkspaceStore.getState().load(project.id, true)
+    const snapshot = () => {
+      const state = useWorkspaceStore.getState()
+      return buildResourceScenarioPreview(state.sheets, {}, state.project.unassignedItems).expectedRows
+    }
+    const changes = [
+      { key: getProjectResourceKey('Bolt', 'pcs'), rate: 40, expression: '20*2' },
+      { key: getProjectResourceKey('Nut', 'pcs'), rate: 60, expression: null },
+    ]
+    const stale = snapshot()
+    useWorkspaceStore.getState().mutateSheet(sheets[0].id, (draft) => { draft.rows[0].rate = 3 })
+    await assert.rejects(useWorkspaceStore.getState().applyResourceScenario(project.id, changes, stale), /changed/)
+    assert.equal(useWorkspaceStore.getState().project.unassignedItems[0].rows[0].rate, 2)
+    const result = await useWorkspaceStore.getState().applyResourceScenario(project.id, changes, snapshot())
+    assert.equal(result.resourceCount, 2)
+    assert.equal(result.rowCount, 4)
+    assert.equal(useWorkspaceStore.getState().project.unassignedItems[0].rows[0].rate, 60)
+    await useWorkspaceStore.getState().load(project.id, true)
+    const rows = useWorkspaceStore.getState().sheets.flatMap((sheet) => sheet.data.rows)
+    assert.deepEqual(rows.filter((item) => item.resource === 'Bolt').map((item) => [item.rate, item.expressions?.rate]), [[40, '20*2'], [40, '20*2']])
+    assert.equal(rows.find((item) => item.resource === 'Nut').rate, 60)
+    assert.equal(useWorkspaceStore.getState().project.unassignedItems[0].rows[0].rate, 60)
+  } finally {
+    useWorkspaceStore.getState().clear()
+    database.close()
+    await database.delete()
+  }
+})

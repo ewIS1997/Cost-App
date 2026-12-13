@@ -1,6 +1,7 @@
 import { REMARK_LIMIT } from './constants.js'
 import { normalizeBoqCode, normalizeResourceText } from './normalization.js'
 import { isPopulatedProjectRow } from './projectSummary.js'
+import { hasImportedItemText } from './importedItemTextContent.js'
 
 export function normalizeReportRemark(value) {
   return normalizeResourceText(value)
@@ -39,7 +40,7 @@ export function writeReportRemark(draft, boqCode, value, sourceItemId = null) {
     draft.reportItemText ??= {}
     const current = draft.reportItemText[sourceItemId] ?? { description: '', remark: '' }
     const next = { ...current, remark }
-    if (!next.description && !next.remark) delete draft.reportItemText[sourceItemId]
+    if (!hasImportedItemText(next)) delete draft.reportItemText[sourceItemId]
     else draft.reportItemText[sourceItemId] = next
     return remark
   }

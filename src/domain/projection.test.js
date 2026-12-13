@@ -11,3 +11,12 @@ test('visible row projection reflects changed rows and sort values on each call'
   const updatedRows = rows.map((row) => row.id === 'a' ? { ...row, resource: 'Door', rate: 4 } : row)
   assert.deepEqual(projectVisibleRowIds(updatedRows, filters, { key: 'rate', direction: 'asc' }), ['b', 'a'])
 })
+
+test('category filter reflects new assignments and sorts by displayed label', () => {
+  const rows = [{ id: 'a', category: 'Material' }, { id: 'b', category: 'Uncategorized' }]
+  const filters = { category: { search: '', condition: '', selected: ['Equipment'] } }
+  assert.deepEqual(projectVisibleRowIds(rows, filters), [])
+  const assigned = rows.map((row) => row.id === 'a' ? { ...row, category: 'Equipment' } : row)
+  assert.deepEqual(projectVisibleRowIds(assigned, filters), ['a'])
+  assert.deepEqual(projectVisibleRowIds(assigned, {}, { key: 'category', direction: 'asc' }), ['a', 'b'])
+})

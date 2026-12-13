@@ -8,13 +8,15 @@ import { createProjectSummaryRows } from '../domain/reportRows.js'
 import { createVisibleReportSummaryRows, reportVisibleRowIds } from '../domain/reportOrdering.js'
 import { hasActiveFilters, reconcileNewVisibleIds, resolveVisibleRows } from '../features/filtering/visibleRowSnapshot.js'
 import { createReportDetailRows } from '../domain/reportDetailRows.js'
-import { summarizeProject } from '../domain/projectSummary.js'
+import { summarizeReportProject } from '../domain/reportSummary.js'
 import { writeReportDescription } from '../domain/reportDescriptions.js'
 import { FilterMenu } from '../features/filtering/FilterMenu.jsx'
 import { classifyClipboardPaste, parseClipboardText, serializeClipboardMatrix } from '../features/cost-grid/clipboard.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
 import { notify, useUiStore } from '../stores/uiStore.js'
 import { writeReportRemark } from '../domain/reportRemarks.js'
+import { SmartTextarea } from '../features/smart-writing/SmartTextarea.jsx'
+import { SmartWritingProvider } from '../features/smart-writing/SmartWritingProvider.jsx'
 import { saveReportsRemarkWithLearning } from '../features/report-remarks/saveReportsRemark.js'
 import { listSheetAttachments, addImageAttachment, deleteImageAttachment } from '../database/repositories.js'
 import { prepareImageAttachment, normalizeAttachmentCode, isImageTargetCurrent } from '../domain/imageAttachments.js'
@@ -24,16 +26,21 @@ import { BoqImageGallery } from '../features/cost-grid/BoqImageGallery.jsx'
 import { BoqImagePreview } from '../features/cost-grid/BoqImagePreview.jsx'
 import { planReportTablePaste, REPORT_EDITABLE_KEYS } from '../domain/reportTableEdit.js'
 import { planUnassignedReportAssignment } from '../domain/reportAssignment.js'
-import { reportClipboardMatrix, reportSelectionBounds } from '../domain/reportGrid.js'
+import { reportClipboardMatrix, reportJumpCell, reportSelectAll, reportSelectionBounds, resolveReportCell } from '../domain/reportGrid.js'
+import { readReportPosition, writeReportPosition } from '../domain/reportViewPosition.js'
 import { exportReportToExcel } from '../features/import-export/reportExcelExport.js'
+import { boqCategoryLabel, boqSummaryItemKey } from '../domain/boqCategories.js'
+import { BoqCategoryPicker } from '../features/boq-categories/BoqCategoryPicker.jsx'
+import { AddBoqItemsDialog } from '../features/reports/AddBoqItemsDialog.jsx'
+import { reportCategoryKeys } from '../domain/boqCategorySelection.js'
 
 const reportUiKey = (projectId) => `project-reports-ui-v1:${projectId}`
-const defaultSummaryWidths = [120, 150, 280, 120, 110, 145, 150, 145, 300]
-const defaultDetailWidths = [120, 140, 240, 90, 90, 90, 110, 110, 110, 120, 110, 130, 280]
-const summaryMinWidths = [90, 120, 160, 90, 72, 100, 100, 100, 160]
-const detailMinWidths = [90, 120, 160, 72, 72, 72, 72, 72, 72, 80, 80, 90, 160]
-const detailLabels = ['Sheet', 'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override', 'Used Cost', 'BOQ Qty', 'Total Cost', 'Remark']
-const detailColumnKeys = ['sheet', 'boqCode', 'resource', 'cqbi', 'unit', 'cr', 'rate', 'cost', 'override', 'usedCost', 'boqQty', 'totalCost', 'remark']
+const defaultSummaryWidths = [120, 150, 280, 120, 110, 145, 150, 145, 300, 160]
+const defaultDetailWidths = [120, 140, 240, 90, 90, 90, 110, 110, 110, 130, 280]
+const summaryMinWidths = [90, 120, 160, 90, 72, 100, 100, 100, 160, 100]
+const detailMinWidths = [90, 120, 160, 72, 72, 72, 72, 72, 80, 90, 160]
+const detailLabels = ['Sheet', 'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'BOQ Qty', 'Total Cost', 'Remark']
+const detailColumnKeys = ['sheet', 'boqCode', 'resource', 'cqbi', 'unit', 'cr', 'rate', 'cost', 'boqQty', 'totalCost', 'remark']
 const EMPTY_UNASSIGNED_ITEMS = []
 
 const summaryColumns = [
@@ -46,6 +53,7 @@ const summaryColumns = [
   { key: 'override', label: 'Total Cost', index: COLUMN_DEFINITIONS.findIndex((column) => column.key === 'override') },
   { key: 'cr', label: '% of Project', index: COLUMN_DEFINITIONS.findIndex((column) => column.key === 'cr') },
   { key: 'remark', label: 'Remark', index: COLUMN_DEFINITIONS.findIndex((column) => column.key === 'remark') },
+  { key: 'category', label: 'Category' },
 ]
 
 function readReportUi(projectId) {
@@ -57,11 +65,13 @@ function readReportUi(projectId) {
     const widths = (value, fallback, minimums) => Array.isArray(value) && value.length === fallback.length
       ? value.map((width, index) => Math.max(minimums[index], Math.min(COLUMN_WIDTH_MAX, Number(width) || fallback[index])))
       : fallback
-    const savedSummaryWidths = Array.isArray(saved.summaryWidths) && saved.summaryWidths.length === defaultSummaryWidths.length - 2
-      ? [...saved.summaryWidths.slice(0, 2), defaultSummaryWidths[2], ...saved.summaryWidths.slice(2, 4), defaultSummaryWidths[4], ...saved.summaryWidths.slice(4)]
-      : Array.isArray(saved.summaryWidths) && saved.summaryWidths.length === defaultSummaryWidths.length - 1
-        ? [...saved.summaryWidths.slice(0, 4), defaultSummaryWidths[4], ...saved.summaryWidths.slice(4)]
-        : saved.summaryWidths
+    const savedSummaryWidths = Array.isArray(saved.summaryWidths) && saved.summaryWidths.length === 9
+      ? [...saved.summaryWidths, defaultSummaryWidths[9]]
+      : Array.isArray(saved.summaryWidths) && saved.summaryWidths.length === 7
+        ? [...saved.summaryWidths.slice(0, 2), defaultSummaryWidths[2], ...saved.summaryWidths.slice(2, 4), defaultSummaryWidths[4], ...saved.summaryWidths.slice(4), defaultSummaryWidths[9]]
+        : Array.isArray(saved.summaryWidths) && saved.summaryWidths.length === 8
+          ? [...saved.summaryWidths.slice(0, 4), defaultSummaryWidths[4], ...saved.summaryWidths.slice(4), defaultSummaryWidths[9]]
+          : saved.summaryWidths
     const filters = {}
     if (saved.filters && typeof saved.filters === 'object') for (const column of summaryColumns) {
       const filter = saved.filters[column.key]
@@ -127,6 +137,9 @@ export function ReportsPage() {
   const [detailRange, setDetailRange] = useState(null)
   const [reportCellError, setReportCellError] = useState('')
   const [assignmentUi, setAssignmentUi] = useState({ projectId: project?.id, selectedIds: [], destinationSheetId: '' })
+  const [categoryTargets, setCategoryTargets] = useState(null)
+  const [categoriesOpen, setCategoriesOpen] = useState(false)
+  const [boqEntryProjectId, setBoqEntryProjectId] = useState(null)
   const selectedUnassignedIds = assignmentUi.projectId === project?.id ? assignmentUi.selectedIds : []
   const assignmentSheetId = assignmentUi.projectId === project?.id ? assignmentUi.destinationSheetId : ''
   const [assigningUnassigned, setAssigningUnassigned] = useState(false)
@@ -136,6 +149,7 @@ export function ReportsPage() {
   const [imagePreview, setImagePreview] = useState(null)
   const [imageDeleteTarget, setImageDeleteTarget] = useState(null)
   const reportScrollRef = useRef(null)
+  const restoredPositionScopeRef = useRef(null)
   const columnsMenuRef = useRef(null)
   const [floatingHeader, setFloatingHeader] = useState(null)
   const pendingImageTarget = useRef(null)
@@ -267,9 +281,10 @@ export function ReportsPage() {
     return unregister
   }, [])
   const unassignedItems = project?.unassignedItems ?? EMPTY_UNASSIGNED_ITEMS
-  const projectSummary = useMemo(() => summarizeProject(sheets, unassignedItems), [sheets, unassignedItems])
-  const summaryRows = useMemo(() => createProjectSummaryRows(sheets, unassignedItems), [sheets, unassignedItems])
+  const projectSummary = useMemo(() => summarizeReportProject(sheets, unassignedItems), [sheets, unassignedItems])
+  const summaryRows = useMemo(() => createProjectSummaryRows(sheets, unassignedItems).map((row) => ({ ...row, category: boqCategoryLabel(project, boqSummaryItemKey(row)) })), [sheets, unassignedItems, project])
   const scopedSummaryRows = useMemo(() => sheetId === 'all' ? summaryRows : summaryRows.filter((row) => row.sheetId === sheetId), [summaryRows, sheetId])
+  const vocabulary = useMemo(() => [...new Set(summaryRows.map(row => row[reportCellEdit?.key]).filter(Boolean))], [summaryRows, reportCellEdit?.key])
   // Transient report rows reuse worksheet column keys solely for filtering/sorting.
   const reportFilterRows = useMemo(() => scopedSummaryRows.map((row) => ({
     ...row,
@@ -340,11 +355,63 @@ export function ReportsPage() {
   const visibleIndexByPhysical = useMemo(() => new Map(visibleSummaryColumnIndexes.map((physical, visible) => [physical, visible])), [visibleSummaryColumnIndexes])
   const reportPlannerColumns = useMemo(() => visibleSummaryColumnIndexes.map((index) => ({ ...summaryColumns[index], key: summaryColumns[index].key === 'resource' ? 'sheetNumber' : summaryColumns[index].key })), [visibleSummaryColumnIndexes])
   const visibleDetailColumns = useMemo(() => detailColumnKeys.map((key, index) => hiddenDetailColumns.includes(key) ? null : ({ key, label: detailLabels[index] })).filter(Boolean), [hiddenDetailColumns])
+  const positionScope = `${report}:${sheetId}`
+  const rememberCell = (cell) => {
+    if (!cell || !project?.id) return
+    const viewport = reportScrollRef.current
+    writeReportPosition(window.sessionStorage, project.id, positionScope, cell, { scrollTop: viewport?.scrollTop ?? 0, scrollLeft: viewport?.scrollLeft ?? 0, pageScrollY: window.scrollY })
+  }
+  const rememberScroll = (viewport) => {
+    if (!project?.id) return
+    const rows = report === 'summary' ? visibleSummaryRows : detailRows
+    const columns = report === 'summary' ? reportPlannerColumns : visibleDetailColumns
+    const savedCell = readReportPosition(window.sessionStorage, project.id, positionScope)?.cell
+    const cell = resolveReportCell(savedCell ?? (report === 'summary' ? activeReportCell : detailActiveCell), rows, columns)
+    if (cell) writeReportPosition(window.sessionStorage, project.id, positionScope, cell, { scrollTop: viewport.scrollTop, scrollLeft: viewport.scrollLeft, pageScrollY: window.scrollY })
+  }
+  useLayoutEffect(() => {
+    if (!project?.id) return
+    const scope = `${project.id}:${positionScope}`
+    const rows = report === 'summary' ? visibleSummaryRows : detailRows
+    const columns = report === 'summary' ? reportPlannerColumns : visibleDetailColumns
+    if (restoredPositionScopeRef.current === scope || !rows.length || !columns.length || !reportScrollRef.current) return
+    const saved = readReportPosition(window.sessionStorage, project.id, positionScope)
+    if (!saved) { restoredPositionScopeRef.current = scope; return }
+    const frame = requestAnimationFrame(() => {
+      restoredPositionScopeRef.current = scope
+      const cell = resolveReportCell(saved.cell, rows, columns)
+      const stillVisible = cell.rowId === saved.cell.rowId && cell.columnKey === saved.cell.columnKey
+      if (report === 'summary') { setActiveReportCell(cell); setReportRange({ anchor: cell, extent: cell }) }
+      else { setDetailActiveCell(cell); setDetailRange({ anchor: cell, extent: cell }) }
+      if (reportScrollRef.current) {
+        reportScrollRef.current.scrollTop = stillVisible ? saved.scrollTop : 0
+        reportScrollRef.current.scrollLeft = stillVisible ? saved.scrollLeft : 0
+      }
+      window.scrollTo({ top: stillVisible ? saved.pageScrollY : 0, behavior: 'instant' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [project?.id, positionScope, report, visibleSummaryRows, reportPlannerColumns, detailRows, visibleDetailColumns])
+  useEffect(() => {
+    if (!project?.id) return undefined
+    const onPageScroll = (event) => {
+      if (event.target !== document || restoredPositionScopeRef.current !== `${project.id}:${positionScope}`) return
+      const saved = readReportPosition(window.sessionStorage, project.id, positionScope)
+      if (saved) writeReportPosition(window.sessionStorage, project.id, positionScope, saved.cell, { ...saved, pageScrollY: window.scrollY })
+    }
+    window.addEventListener('scroll', onPageScroll, true)
+    return () => window.removeEventListener('scroll', onPageScroll, true)
+  }, [project?.id, positionScope])
   const summaryRowIndexById = useMemo(() => new Map(visibleSummaryRows.map((row, index) => [row.id, index])), [visibleSummaryRows])
   const summaryColumnIndexByKey = useMemo(() => new Map(reportPlannerColumns.map((column, index) => [column.key, index])), [reportPlannerColumns])
   const detailRowIndexById = useMemo(() => new Map(detailRows.map((row, index) => [row.id, index])), [detailRows])
   const detailColumnIndexByKey = useMemo(() => new Map(visibleDetailColumns.map((column, index) => [column.key, index])), [visibleDetailColumns])
   const reportRangeBounds = useMemo(() => reportSelectionBounds(reportRange, visibleSummaryRows, reportPlannerColumns), [reportRange, visibleSummaryRows, reportPlannerColumns])
+  const selectedCategoryKeys = reportCategoryKeys(visibleSummaryRows, reportRangeBounds)
+  const openCategoryForReportRow = async (row, anchor) => {
+    const keys = reportCategoryKeys(visibleSummaryRows, reportRangeBounds, row?.id ?? null)
+    if (!await saveDraftRef.current()) return
+    if (keys.length) setCategoryTargets({ keys, anchor })
+  }
   const detailRangeBounds = useMemo(() => reportSelectionBounds(detailRange, detailRows, visibleDetailColumns), [detailRange, detailRows, visibleDetailColumns])
   const activeSummaryCellVisible = Boolean(activeReportCell && summaryRowIndexById.has(activeReportCell.rowId) && summaryColumnIndexByKey.has(activeReportCell.columnKey))
   const activeDetailCellVisible = Boolean(detailActiveCell && detailRowIndexById.has(detailActiveCell.rowId) && detailColumnIndexByKey.has(detailActiveCell.columnKey))
@@ -364,6 +431,7 @@ export function ReportsPage() {
     const anchor = event?.shiftKey && anchorStillVisible ? reportRange.anchor : cell
     setActiveReportCell(cell)
     setReportRange({ anchor, extent: cell })
+    rememberCell(cell)
   }
   useEffect(() => {
     const onPointerUp = () => { reportSelectingRef.current = false }
@@ -387,7 +455,7 @@ export function ReportsPage() {
     'aria-selected': reportCellSelected(row.id, columnIndex),
     'data-report-column-key': reportPlannerColumns[columnIndex]?.key,
     onPointerDown: (event) => {
-      if (event.button !== 0 || (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"],.report-assignment-drag-point'))) return
+      if (event.button !== 0 || (event.target instanceof HTMLElement && event.target.closest('button,input,textarea,select,[contenteditable="true"],.report-assignment-drag-point'))) return
       window.getSelection()?.removeAllRanges()
       reportSelectingRef.current = true
       reportPointerDraggedRef.current = false
@@ -401,6 +469,7 @@ export function ReportsPage() {
       }
     },
     onClick: (event) => {
+      if (event.target instanceof HTMLElement && event.target.closest('button,input,textarea,select,[contenteditable="true"]')) return
       if (reportPointerDraggedRef.current) { reportPointerDraggedRef.current = false; return }
       if (!reportSelectingRef.current) {
         event.currentTarget.focus()
@@ -410,21 +479,25 @@ export function ReportsPage() {
     onDoubleClick: () => startReportCellEdit(row, rowIndex, physicalColumn),
     onPaste: (event) => void handleReportPaste(event, rowIndex, columnIndex, row.id),
     onKeyDown: (event) => {
-      if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"]')) return
-      if (event.ctrlKey && event.shiftKey && event.key === 'ArrowDown') {
-        const column = reportPlannerColumns[columnIndex]
-        const lastRow = visibleSummaryRows.at(-1)
-        if (!column || !lastRow) return
+      if (event.target !== event.currentTarget) return
+      const modifier = (event.ctrlKey || event.metaKey) && !event.altKey
+      if (modifier && !event.shiftKey && event.key.toLowerCase() === 'a') {
+        const result = reportSelectAll(visibleSummaryRows, reportPlannerColumns, { rowId: row.id, columnKey: reportPlannerColumns[columnIndex]?.key })
+        if (!result) return
         event.preventDefault()
-        const keepsColumnSelection = reportRange?.extent.rowId === row.id
-          && reportRange.extent.columnKey === column.key
-          && reportRange.anchor.columnKey === column.key
-          && summaryRowIndexById.has(reportRange.anchor.rowId)
-        const anchor = keepsColumnSelection ? reportRange.anchor : { rowId: row.id, columnKey: column.key }
-        const extent = { rowId: lastRow.id, columnKey: column.key }
-        setActiveReportCell(extent)
-        setReportRange({ anchor, extent })
-        reportCellRefs.current.get(`${lastRow.id}:${column.key}`)?.focus()
+        setReportRange(result.selection)
+        setActiveReportCell(result.activeCell)
+        rememberCell(result.activeCell)
+        return
+      }
+      if (modifier && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
+        event.preventDefault()
+        const target = reportJumpCell(visibleSummaryRows, reportPlannerColumns, rowIndex, columnIndex, event.key, reportClipboardValue)
+        const nextRow = visibleSummaryRows[target.rowIndex]
+        const nextColumn = reportPlannerColumns[target.columnIndex]
+        if (!nextRow || !nextColumn) return
+        selectReportCell(nextRow.id, target.columnIndex, event.shiftKey ? { shiftKey: true } : undefined)
+        reportCellRefs.current.get(`${nextRow.id}:${nextColumn.key}`)?.focus()
         return
       }
       if (event.key === 'Enter' || event.key === 'F2') {
@@ -455,6 +528,7 @@ export function ReportsPage() {
     setDetailActiveCell(cell)
     const anchorStillVisible = detailRange && detailRowIndexById.has(detailRange.anchor.rowId) && detailColumnIndexByKey.has(detailRange.anchor.columnKey)
     setDetailRange({ anchor: event?.shiftKey && anchorStillVisible ? detailRange.anchor : cell, extent: cell })
+    rememberCell(cell)
   }
   const detailCellInteractionProps = (record, rowIndex, columnIndex) => ({
     tabIndex: detailActiveCell?.rowId === record.id && detailActiveCell.columnKey === visibleDetailColumns[columnIndex]?.key ? 0 : !activeDetailCellVisible && rowIndex === 0 && columnIndex === 0 ? 0 : -1,
@@ -475,21 +549,16 @@ export function ReportsPage() {
       if (!reportSelectingRef.current) { event.currentTarget.focus(); selectDetailCell(record.id, columnIndex, event) }
     },
     onKeyDown: (event) => {
-      if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"]')) return
-      if (event.ctrlKey && event.shiftKey && event.key === 'ArrowDown') {
-        const column = visibleDetailColumns[columnIndex]
-        const lastRow = detailRows.at(-1)
-        if (!column || !lastRow) return
+      if (event.target !== event.currentTarget) return
+      const modifier = (event.ctrlKey || event.metaKey) && !event.altKey
+      if (modifier && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
         event.preventDefault()
-        const keepsColumnSelection = detailRange?.extent.rowId === record.id
-          && detailRange.extent.columnKey === column.key
-          && detailRange.anchor.columnKey === column.key
-          && detailRowIndexById.has(detailRange.anchor.rowId)
-        const anchor = keepsColumnSelection ? detailRange.anchor : { rowId: record.id, columnKey: column.key }
-        const extent = { rowId: lastRow.id, columnKey: column.key }
-        setDetailActiveCell(extent)
-        setDetailRange({ anchor, extent })
-        document.querySelector(`[data-detail-row-id="${CSS.escape(lastRow.id)}"] [data-detail-column="${CSS.escape(column.key)}"]`)?.focus()
+        const target = reportJumpCell(detailRows, visibleDetailColumns, rowIndex, columnIndex, event.key, detailCellValue)
+        const nextRow = detailRows[target.rowIndex]
+        const nextColumn = visibleDetailColumns[target.columnIndex]
+        if (!nextRow || !nextColumn) return
+        selectDetailCell(nextRow.id, target.columnIndex, event.shiftKey ? { shiftKey: true } : undefined)
+        document.querySelector(`[data-detail-row-id="${CSS.escape(nextRow.id)}"] [data-detail-column="${CSS.escape(nextColumn.key)}"]`)?.focus()
         return
       }
       if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return
@@ -512,6 +581,7 @@ export function ReportsPage() {
     if (key === 'rate') return row.unitCost ?? ''
     if (key === 'override') return row.totalCost ?? ''
     if (key === 'cr') return row.percentage === null ? '' : `${row.percentage}%`
+    if (key === 'category') return row.category
     return row.remark
   }
   const copyReportRange = (event) => {
@@ -531,7 +601,7 @@ export function ReportsPage() {
     if (cellCount > FILL_CELL_LIMIT) { event.preventDefault(); notify(`A copy operation cannot exceed ${FILL_CELL_LIMIT.toLocaleString()} cells.`, 'warning'); return }
     const valueForColumn = (record, column) => {
       const { row, sheet, boqCode, derived } = record
-      return ({ sheet, boqCode, resource: row.resource, cqbi: row.cqbi ?? '', unit: row.unit, cr: row.cr ?? '', rate: row.rate ?? '', cost: derived.cost ?? '', override: row.override ?? '', usedCost: derived.usedCost ?? '', boqQty: row.boqQty ?? '', totalCost: derived.totalCost ?? '', remark: row.remark ?? '' })[column.key]
+      return ({ sheet, boqCode, resource: row.resource, cqbi: row.cqbi ?? '', unit: row.unit, cr: row.cr ?? '', rate: row.rate ?? '', cost: derived.cost ?? '', boqQty: row.boqQty ?? '', totalCost: derived.totalCost ?? '', remark: row.remark ?? '' })[column.key]
     }
     event.preventDefault()
     event.clipboardData.setData('text/plain', serializeClipboardMatrix(reportClipboardMatrix(detailRows, visibleDetailColumns, detailRangeBounds, valueForColumn)))
@@ -814,6 +884,12 @@ export function ReportsPage() {
     const base = current.projectId === project?.id ? current : { projectId: project?.id, selectedIds: [], destinationSheetId: '' }
     return { ...base, ...update(base) }
   })
+  const detailCellValue = (record, column) => {
+    if (column.key === 'sheet') return record.sheet
+    if (column.key === 'boqCode') return record.boqCode
+    if (['cost', 'totalCost'].includes(column.key)) return record.derived[column.key]
+    return record.row[column.key]
+  }
   const assignSelectedUnassignedItems = async () => {
     if (assigningUnassigned) return
     setAssigningUnassigned(true)
@@ -836,7 +912,7 @@ export function ReportsPage() {
         sheets: latestSheets.map(({ id, data }) => ({ id, data: structuredClone(data) })),
       }
       await latest.applyReportTableChanges({
-        project: { ...latest.project, unassignedItems: plan.unassignedItems },
+         project: { ...latest.project, unassignedItems: plan.unassignedItems, boqCategoryAssignments: plan.boqCategoryAssignments },
         sheets: plan.sheets.filter((sheet) => {
           const current = latestSheets.find((item) => item.id === sheet.id)
           return current && current.id === assignmentSheetId
@@ -863,14 +939,14 @@ export function ReportsPage() {
     const latestUnassignedItems = latest.project.unassignedItems ?? EMPTY_UNASSIGNED_ITEMS
     const copiedSheet = sheetId === 'all' ? 'All sheets' : sheetId === 'unassigned' ? 'Unassigned' : latestSheets.find((sheet) => sheet.id === sheetId)?.name ?? 'Selected sheet'
     const headers = copiedReport === 'summary'
-      ? ['Sheet Number', 'BOQ Code', 'Description', 'BOQ Qty', 'Unit', 'Unit Cost', 'Total Cost', '% of Project', 'Remark']
-      : ['Sheet', 'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override', 'Used Cost', 'BOQ Qty', 'Total Cost', 'Remark']
+      ? ['Sheet Number', 'BOQ Code', 'Description', 'BOQ Qty', 'Unit', 'Unit Cost', 'Total Cost', '% of Project', 'Remark', 'Category']
+      : ['Sheet', 'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'BOQ Qty', 'Total Cost', 'Remark']
     const latestSummaryRows = createProjectSummaryRows(latestSheets, latestUnassignedItems)
     const latestScopedSummaryRows = sheetId === 'all' ? latestSummaryRows : latestSummaryRows.filter((row) => row.sheetId === sheetId)
     const latestFilterRows = latestScopedSummaryRows.map((row) => ({ ...row, resource: row.sheet, rate: row.unitCost, override: row.totalCost, cr: row.percentage }))
     const values = copiedReport === 'summary'
-      ? resolveVisibleRows(latestFilterRows, filteredSummaryIds ?? reportVisibleRowIds(latestFilterRows, summaryFilters, summarySort)).map((row) => [row.unassignedId ? '' : row.sheet, row.boqCode || 'Unassigned', row.description, row.boqQty ?? '', row.unit ?? '', row.unitCost ?? '', row.totalCost, row.percentage === null ? '' : `${row.percentage}%`, row.remark])
-      : createReportDetailRows(latestSheets, latestUnassignedItems, sheetId).map(({ sheet, boqCode, row, derived }) => [sheet, boqCode, row.resource, row.cqbi ?? '', row.unit, row.cr ?? '', row.rate ?? '', derived.cost ?? '', row.override ?? '', derived.usedCost ?? '', row.boqQty ?? '', derived.totalCost ?? '', row.remark])
+      ? resolveVisibleRows(latestFilterRows, filteredSummaryIds ?? reportVisibleRowIds(latestFilterRows, summaryFilters, summarySort)).map((row) => [row.unassignedId ? '' : row.sheet, row.boqCode || 'Unassigned', row.description, row.boqQty ?? '', row.unit ?? '', row.unitCost ?? '', row.totalCost, row.percentage === null ? '' : `${row.percentage}%`, row.remark, boqCategoryLabel(latest.project, boqSummaryItemKey(row))])
+      : createReportDetailRows(latestSheets, latestUnassignedItems, sheetId).map(({ sheet, boqCode, row, derived }) => [sheet, boqCode, row.resource, row.cqbi ?? '', row.unit, row.cr ?? '', row.rate ?? '', derived.cost ?? '', row.boqQty ?? '', derived.totalCost ?? '', row.remark])
     const text = serializeClipboardMatrix([headers, ...values])
     setCopying(true)
     try {
@@ -906,6 +982,7 @@ export function ReportsPage() {
         : []
       const result = await exportReportToExcel({
         projectName: currentProject.name,
+        project: currentProject,
         sheets: currentSheets,
         unassignedItems: currentUnassignedItems,
         attachments: exportAttachments,
@@ -920,7 +997,7 @@ export function ReportsPage() {
     }
   }
 
-  return <div className="page-wrap report-page">
+  return <SmartWritingProvider project={vocabulary}><div className="page-wrap report-page">
     <div className="report-controls">
       <div className="report-heading">
         <p className="eyebrow">PROJECT OUTPUT</p>
@@ -929,6 +1006,7 @@ export function ReportsPage() {
       </div>
       <div className="report-toolbar">
         <div className="report-toolbar-row report-toolbar-view" role="group" aria-label="Report and view options">
+          <button type="button" className="secondary-button" disabled={project.costRevisionState === 'released'} onClick={() => setCategoriesOpen(true)}>Manage BOQ Categories</button>
           <label>Report
             <select value={report} onChange={async (event) => {
               const nextReport = event.target.value
@@ -975,6 +1053,12 @@ export function ReportsPage() {
         </div>
         <div className="report-toolbar-row report-toolbar-output" role="group" aria-label="Report output and history">
           <div className="report-toolbar-output-actions">
+            <button className="secondary-button" type="button" disabled={project.costRevisionState === 'released'} title={project.costRevisionState === 'released' ? 'Start a new revision before adding BOQ items.' : 'Paste BOQ items from Excel and append to a Cost Load sheet.'} onClick={async () => {
+              try {
+                if (!await saveDraftRef.current()) return
+                if (useWorkspaceStore.getState().project?.id === project.id) setBoqEntryProjectId(project.id)
+              } catch (error) { notify(`Could not open BOQ entry: ${error.message}`, 'error') }
+            }}>Add BOQ Items</button>
             <button className="secondary-button" type="button" onClick={copyTable} disabled={copying}>{copying ? 'Copying…' : 'Copy table'}</button>
           <button type="button" className="secondary-button" onClick={() => { setExportIncludesImages(false); setExportDialogOpen(true) }} disabled={exporting}><Download aria-hidden="true" /> Export to Excel</button>
           <button className="primary-button" type="button" onClick={printReport}>Print</button>
@@ -998,7 +1082,7 @@ export function ReportsPage() {
     </div>
     <article className="report-paper"><header><p>BOQ COST LOAD · {report === 'summary' ? 'PROJECT SUMMARY' : 'RESOURCE DETAIL'}</p><h2>{project.name}</h2><p>Generated {new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date())}</p></header>
       {report === 'summary' ? <>
-        <div className="report-total"><span>Full project total <small>· percentages use all project sheets</small></span><strong>{money(projectSummary.total)}</strong></div>
+        <div className="report-total"><span>Full project total <small>· percentages use all project sheets · costs from rows with blank resource names are excluded</small></span><strong>{money(projectSummary.total)}</strong></div>
         {unassignedItems.length > 0 && <div className="report-unassigned-warning" role="status"><strong>{unassignedItems.length} item{unassignedItems.length === 1 ? '' : 's'} need a Sheet Number.</strong><span>These items remain included in the project total.</span><button type="button" onClick={() => void changeReportScope('unassigned')}>Review unassigned</button></div>}
         {sheetId === 'unassigned' && unassignedItems.length > 0 && <section className="report-assignment-toolbar" aria-label="Assign unassigned BOQ items">
           <div className="report-assignment-selection">
@@ -1023,24 +1107,25 @@ export function ReportsPage() {
           </button>
           <small>Select BOQ items, choose a worksheet, then assign.</small>
         </section>}
-        <div className="report-table-meta"><span>{visibleSummaryRows.length.toLocaleString()} of {scopedSummaryRows.length.toLocaleString()} BOQ items shown{sheetId !== 'all' ? ' · percentages remain based on the full project' : ''}</span><span>{activeFilterCount > 0 && <button type="button" onClick={clearAllFilters}>Clear all filters</button>}</span></div>
-          {visibleSummaryRows.length ? <div className="report-table-scroll" ref={reportScrollRef}><table className="report-excel-table report-summary-table" onCopy={copyReportRange} style={{ width: visibleColumnWidth, minWidth: Math.min(760, visibleColumnWidth) }}>
+        <div className="report-table-meta"><span>{visibleSummaryRows.length.toLocaleString()} of {scopedSummaryRows.length.toLocaleString()} BOQ items shown{sheetId !== 'all' ? ' · percentages remain based on the full project' : ''}</span><span>{project.costRevisionState !== 'released' && selectedCategoryKeys.length >= 2 && <button type="button" className="boq-category-bulk-action" onClick={(event) => void openCategoryForReportRow(null, event.currentTarget)}>{selectedCategoryKeys.length} BOQ items selected · Assign / Change Category</button>}{activeFilterCount > 0 && <button type="button" onClick={clearAllFilters}>Clear all filters</button>}</span></div>
+           {visibleSummaryRows.length ? <div className="report-table-scroll" ref={reportScrollRef} onScroll={(event) => rememberScroll(event.currentTarget)}><table className="report-excel-table report-summary-table" tabIndex={-1} onCopy={copyReportRange} style={{ width: visibleColumnWidth, minWidth: Math.min(760, visibleColumnWidth) }}>
           <colgroup>{summaryWidths.map((width, index) => <col key={index} style={{ width, display: hiddenSummaryColumns.includes(summaryColumns[index].key) ? 'none' : undefined }} />)}</colgroup>
           <thead><tr>{summaryColumns.map(renderSummaryHeader)}</tr></thead>
-            <tbody>{visibleSummaryRows.map((row, rowIndex) => <Fragment key={row.id}><tr data-report-row-id={row.id} data-unassigned-id={row.unassignedId ?? ''} style={reportCellEdit?.rowId === row.id && reportCellEdit.rowHeight ? { height: `${reportCellEdit.rowHeight}px` } : undefined}>
+            <tbody>{visibleSummaryRows.map((row, rowIndex) => <Fragment key={row.id}><tr data-report-row-id={row.id} data-unassigned-id={row.unassignedId ?? ''} onContextMenu={(event) => { if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select')) return; event.preventDefault(); if (project.costRevisionState !== 'released') void openCategoryForReportRow(row, event.target.closest('td') ?? event.currentTarget) }} style={reportCellEdit?.rowId === row.id && reportCellEdit.rowHeight ? { height: `${reportCellEdit.rowHeight}px` } : undefined}>
               {renderReportInputCell(row,rowIndex,0,row.sheet,'',reportCellStyle('resource',hiddenSummaryColumns))}{renderReportInputCell(row,rowIndex,1,row.boqCode,'',reportCellStyle('boqCode',hiddenSummaryColumns))}<td {...(visibleIndexByPhysical.has(2) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(2),2) : {})} className={`report-description-cell${row.unassignedId ? ' report-unassigned-cell' : ''}${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'description' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(2) && reportCellSelected(row.id,visibleIndexByPhysical.get(2)) ? ' is-range-selected' : ''}`} style={reportCellStyle('description', hiddenSummaryColumns)}>
               {reportCellEdit?.rowId === row.id && reportCellEdit.columnIndex === visibleIndexByPhysical.get(2)
-                  ? <textarea ref={reportCellEditorRef} className="report-cell-editor" autoFocus aria-label={`Description for ${row.boqCode || 'unassigned item'} on ${row.sheet}`} aria-invalid={Boolean(reportCellError)} value={reportCellEdit.value} onChange={(event) => { setReportCellEdit((current) => ({...current,value:event.target.value})); setReportCellError('') }} onBlur={() => void commitReportCellEdit(false)} onKeyDown={(event) => { if(event.key==='Escape'){event.preventDefault();cancelReportCellEdit()} else if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void commitReportCellEdit(false)} else if(event.key==='Tab'){event.preventDefault();void commitReportCellEdit(true)} }} />
+                   ? <SmartTextarea ref={reportCellEditorRef} className="report-cell-editor" autoFocus aria-label={`Description for ${row.boqCode || 'unassigned item'} on ${row.sheet}`} aria-invalid={Boolean(reportCellError)} value={reportCellEdit.value} onChange={(event) => { setReportCellEdit((current) => ({...current,value:event.target.value})); setReportCellError('') }} onBlur={() => void commitReportCellEdit(false)} onKeyDown={(event) => { if(event.key==='Escape'){event.preventDefault();cancelReportCellEdit()} else if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void commitReportCellEdit(false)} else if(event.key==='Tab'){event.preventDefault();void commitReportCellEdit(true)} }} />
                     : <span className={`report-remark-display${row.description ? '' : ' is-empty'}`}><span>{row.description || 'Add a description…'}</span></span>}{reportCellEdit?.rowId === row.id && reportCellEdit.key === 'description' && reportCellError && <small className="report-cell-error" role="alert">{reportCellError}</small>}
               </td>{renderReportInputCell(row,rowIndex,3,row.boqQty === null ? '' : number(row.boqQty, preferences?.quantityDecimals),'report-number-cell',reportCellStyle('boqQty',hiddenSummaryColumns))}{renderReportInputCell(row,rowIndex,4,row.unit,'',reportCellStyle('unit',hiddenSummaryColumns))}<td {...(visibleIndexByPhysical.has(5) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(5),5) : {})} className={`report-number-cell${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'rate' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(5) && reportCellSelected(row.id,visibleIndexByPhysical.get(5)) ? ' is-range-selected' : ''}`} style={reportCellStyle('rate', hiddenSummaryColumns)}>{money(row.unitCost)}</td><td {...(visibleIndexByPhysical.has(6) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(6),6) : {})} className={`report-number-cell${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'override' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(6) && reportCellSelected(row.id,visibleIndexByPhysical.get(6)) ? ' is-range-selected' : ''}`} style={reportCellStyle('override', hiddenSummaryColumns)}>{money(row.totalCost)}</td><td {...(visibleIndexByPhysical.has(7) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(7),7) : {})} className={`report-number-cell${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'cr' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(7) && reportCellSelected(row.id,visibleIndexByPhysical.get(7)) ? ' is-range-selected' : ''}`} style={reportCellStyle('cr', hiddenSummaryColumns)}>{row.percentage === null ? '—' : `${number(row.percentage, 2)}%`}</td><td {...(visibleIndexByPhysical.has(8) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(8),8) : {})} className={`report-remark-cell${row.unassignedId ? ' report-unassigned-cell' : ''}${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'remark' ? ' is-active-report-cell' : ''}${visibleIndexByPhysical.has(8) && reportCellSelected(row.id,visibleIndexByPhysical.get(8)) ? ' is-range-selected' : ''}`} style={reportCellStyle('remark', hiddenSummaryColumns)}>
                {reportCellEdit?.rowId === row.id && reportCellEdit.columnIndex === visibleIndexByPhysical.get(8)
-                    ? <textarea ref={reportCellEditorRef} className="report-cell-editor" autoFocus aria-label={`Reports Remark for ${row.boqCode || 'unassigned item'} on ${row.sheet}`} aria-invalid={Boolean(reportCellError)} value={reportCellEdit.value} onChange={(event) => { setReportCellEdit((current) => ({...current,value:event.target.value})); setReportCellError('') }} onBlur={() => void commitReportCellEdit(false)} onKeyDown={(event) => {if(event.key==='Escape'){event.preventDefault();cancelReportCellEdit()}else if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void commitReportCellEdit(false)}else if(event.key==='Tab'){event.preventDefault();void commitReportCellEdit(true)}}} />
+                     ? <SmartTextarea ref={reportCellEditorRef} className="report-cell-editor" autoFocus aria-label={`Reports Remark for ${row.boqCode || 'unassigned item'} on ${row.sheet}`} aria-invalid={Boolean(reportCellError)} value={reportCellEdit.value} onChange={(event) => { setReportCellEdit((current) => ({...current,value:event.target.value})); setReportCellError('') }} onBlur={() => void commitReportCellEdit(false)} onKeyDown={(event) => {if(event.key==='Escape'){event.preventDefault();cancelReportCellEdit()}else if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void commitReportCellEdit(false)}else if(event.key==='Tab'){event.preventDefault();void commitReportCellEdit(true)}}} />
                    : <span className={`report-remark-display${row.remark ? '' : ' is-empty'}`}>
                     <span>{row.remark || (row.boqCode ? 'Add a BQ item remark…' : 'Add an unassigned item remark…')}</span>
                   </span>}{reportCellEdit?.rowId === row.id && reportCellEdit.key === 'remark' && reportCellError && <small className="report-cell-error" role="alert">{reportCellError}</small>}
-            </td>
+            </td><td {...(visibleIndexByPhysical.has(9) ? reportCellInteractionProps(row,rowIndex,visibleIndexByPhysical.get(9),9) : {})} className={`${activeReportCell?.rowId === row.id && activeReportCell.columnKey === 'category' ? 'is-active-report-cell ' : ''}${visibleIndexByPhysical.has(9) && reportCellSelected(row.id,visibleIndexByPhysical.get(9)) ? 'is-range-selected' : ''}`} style={reportCellStyle('category', hiddenSummaryColumns)}><button type="button" className="boq-report-category-button" disabled={project.costRevisionState === 'released'} onClick={(event) => void openCategoryForReportRow(row, event.currentTarget)} aria-label={`Category for ${row.boqCode || 'unassigned item'}: ${row.category}`}>{row.category}</button></td>
           </tr>{showImages && itemAttachments(row).length > 0 && <tr className="report-image-row" key={`${row.id}:images`}><td colSpan={summaryColumns.length}><div className="report-image-gallery"><BoqImageGallery attachments={itemAttachments(row)} showImages eager allowAddImage={!row.unassignedId} onPreview={(attachment) => setImagePreview({ ...attachment, itemKey: row.id })} onDeleteRequest={setImageDeleteTarget} onAddImage={() => openImagePicker(row)} onImageError={markImageUnavailable} onImageLoad={() => {}} /></div></td></tr>}</Fragment>)}</tbody>
         </table></div> : <div className="report-no-results">No matching BQ items. <button type="button" onClick={clearAllFilters}>Clear filters</button></div>}
+        {categoryTargets?.keys.length > 0 && <BoqCategoryPicker projectId={project.id} itemKeys={categoryTargets.keys} anchor={categoryTargets.anchor} onClose={() => setCategoryTargets(null)} />}
         {openFilter && <FilterMenu
           key={openFilter}
           column={summaryColumns.find((column) => column.key === openFilter)}
@@ -1055,23 +1140,25 @@ export function ReportsPage() {
           onClose={() => setOpenFilter(null)}
           triggerElement={filterTrigger}
         />}
-        </> : detailRows.length ? <div className="report-table-scroll" ref={reportScrollRef}>
+         </> : detailRows.length ? <div className="report-table-scroll" ref={reportScrollRef} onScroll={(event) => rememberScroll(event.currentTarget)}>
           <table className="report-excel-table report-detail-table" onCopy={copyDetailRange} style={{ width: visibleColumnWidth }}>
             <colgroup>{detailWidths.map((width, index) => <col key={index} style={{ width, display: hiddenDetailColumns.includes(detailColumnKeys[index]) ? 'none' : undefined }} />)}</colgroup>
             <thead><tr>{detailLabels.map((label, index) => <th key={label} style={{ width: detailWidths[index], minWidth: detailWidths[index], display: hiddenDetailColumns.includes(detailColumnKeys[index]) ? 'none' : undefined }}><div className="report-header-content"><span>{label}</span></div><span className="report-column-resize" role="separator" tabIndex="0" aria-orientation="vertical" aria-valuemin={detailMinWidths[index]} aria-valuemax={COLUMN_WIDTH_MAX} aria-valuenow={detailWidths[index]} aria-label={`Resize ${label} column`} onPointerDown={(event) => beginResize(event, 'detail', index, detailWidths)} onKeyDown={(event) => resizeWithKeyboard(event, 'detail', index, detailWidths, setDetailWidths, detailMinWidths[index])} /></th>)}</tr></thead>
             <tbody>{detailRows.map((record, rowIndex) => {
      const { row, sheet, boqCode, derived } = record
-               const values = { sheet, boqCode, resource: row.resource, cqbi: row.cqbi ?? '', unit: row.unit, cr: row.cr ?? '', rate: row.rate ?? '', cost: derived.cost ?? '', override: row.override ?? '', usedCost: derived.usedCost ?? '', boqQty: row.boqQty ?? '', totalCost: derived.totalCost ?? '', remark: row.remark ?? '' }
+               const values = { sheet, boqCode, resource: row.resource, cqbi: row.cqbi ?? '', unit: row.unit, cr: row.cr ?? '', rate: row.rate ?? '', cost: derived.cost ?? '', boqQty: row.boqQty ?? '', totalCost: derived.totalCost ?? '', remark: row.remark ?? '' }
               return <tr key={record.id} data-detail-row-id={record.id}>{detailColumnKeys.map((key) => {
                 const columnIndex = detailColumnIndexByKey.get(key)
                 const column = { key }
                 const selected = columnIndex !== undefined && detailCellSelected(record.id, columnIndex)
-                return <td key={key} data-detail-column={key} {...(columnIndex === undefined ? {} : detailCellInteractionProps(record, rowIndex, columnIndex))} className={`${detailActiveCell?.rowId === record.id && detailActiveCell.columnKey === key ? 'is-active-report-cell ' : ''}${selected ? 'is-range-selected' : ''}${['rate', 'cost', 'override', 'usedCost', 'boqQty', 'totalCost', 'cqbi', 'cr'].includes(key) ? ' report-number-cell' : ''}`} style={{ ...reportCellStyle(key, hiddenDetailColumns), ...(key === 'remark' ? { minWidth: detailWidths[12] } : {}) }}>{values[column.key]}</td>
+                return <td key={key} data-detail-column={key} {...(columnIndex === undefined ? {} : detailCellInteractionProps(record, rowIndex, columnIndex))} className={`${detailActiveCell?.rowId === record.id && detailActiveCell.columnKey === key ? 'is-active-report-cell ' : ''}${selected ? 'is-range-selected' : ''}${['rate', 'cost', 'boqQty', 'totalCost', 'cqbi', 'cr'].includes(key) ? ' report-number-cell' : ''}`} style={{ ...reportCellStyle(key, hiddenDetailColumns), ...(key === 'remark' ? { minWidth: detailWidths[10] } : {}) }}>{values[column.key]}</td>
               })}</tr>
             })}</tbody>
           </table>
         </div> : <div className="report-no-results">No resource detail rows are available in this sheet scope.</div>}
-       {renderFloatingHeader()}
+        {renderFloatingHeader()}
+        {categoriesOpen && <BoqCategoryPicker projectId={project.id} startInManageMode onClose={() => setCategoriesOpen(false)} />}
+        {boqEntryProjectId === project.id && <AddBoqItemsDialog key={project.id} projectId={project.id} onClose={() => setBoqEntryProjectId(null)} />}
        <input ref={imageInputRef} className="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" aria-label="Choose image to attach to BOQ item" onChange={(event) => { const file = event.target.files?.[0]; const target = pendingImageTarget.current; pendingImageTarget.current = null; if (file && target) void addReportImage(file, target) }} />
        {imagePreview && <BoqImagePreview attachment={imagePreview} attachments={itemAttachments(visibleSummaryRows.find((row) => row.id === imagePreview.itemKey) ?? { sheetId: imagePreview.sheetId, boqCode: imagePreview.boqCode })} onClose={() => setImagePreview(null)} onDeleteRequest={(attachment) => { setImageDeleteTarget(attachment); setImagePreview(null) }} />}
         {imageDeleteTarget && <ConfirmDialog title="Delete attached image?" danger confirmLabel="Delete image" onClose={() => setImageDeleteTarget(null)} onConfirm={async () => { try { await deleteImageAttachment(imageDeleteTarget.id); notify('Image deleted.'); setImageDeleteTarget(null) } catch (error) { notify(`Could not delete image: ${error.message}`, 'error') } }}>This removes the image from BOQ item <strong>{imageDeleteTarget.boqCode}</strong>.</ConfirmDialog>}
@@ -1089,5 +1176,5 @@ export function ReportsPage() {
           </footer>
         </Modal>}
       </article>
-  </div>
+  </div></SmartWritingProvider>
 }

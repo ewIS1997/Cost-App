@@ -15,7 +15,7 @@ export function AppLayout({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
   const { project, saveStatus, retryFailedSaves } = useWorkspaceStore()
-  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|upload-boq|original-boq|resources|summary|reports|rfi|revisions)$/.test(location.pathname)
+  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|upload-boq|original-boq|resources|cost-sheet|summary|reports|rfi|revisions)$/.test(location.pathname)
   const routeProjectSegment = projectRouteActive ? location.pathname.split('/')[2] : null
   const workspaceMatchesRoute = Boolean(project && (routeProjectSegment === project.id || routeProjectSegment === getProjectRouteSlug(project)))
   const preferences=useUiStore((state)=>state.preferences)
@@ -85,6 +85,7 @@ export function AppLayout({ children }) {
         {projectRouteActive && project && <nav aria-label="Project pages" className="top-nav project-nav">
           <NavLink to={projectRoutePath(project, 'cost-load')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Load</NavLink>
           <NavLink to={projectRoutePath(project, 'resources')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Resources</NavLink>
+          <NavLink to={projectRoutePath(project, 'cost-sheet')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Sheet</NavLink>
           <NavLink to={projectRoutePath(project, 'summary')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Summary</NavLink>
           <NavLink to={projectRoutePath(project, 'reports')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Reports</NavLink>
           <NavLink to={projectRoutePath(project, 'rfi')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>RFIs</NavLink>

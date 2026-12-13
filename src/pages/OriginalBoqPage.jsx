@@ -6,7 +6,7 @@ import { useUiStore } from '../stores/uiStore.js'
 import { formatNumber } from '../domain/calculations.js'
 import { loadBoqWorkbookBlob, loadBoqWorkbookMetadata } from '../database/boqRepository.js'
 import { projectRoutePath } from '../domain/projectRoutes.js'
-import { effectivePricingFactor, planBoqPricing } from '../features/upload-boq/boqPricing.js'
+import { displayPricingFactor, effectivePricingFactor, planBoqPricing } from '../features/upload-boq/boqPricing.js'
 import { buildBoqLivePreview } from '../features/upload-boq/boqLivePreview.js'
 import { BOQ_ROW_FILTERS, deriveFilteredRows, deriveVisibleColumns, deriveVisibleRowModel, deriveWorksheetMatches, getColumnFilterValues, getColumnLabel, parseExcelColumn, parseExcelRowRange } from '../features/upload-boq/boqWorksheetView.js'
 import { parseBoqWorkbookForPreview } from '../features/upload-boq/boqWorkbookParse.js'
@@ -388,8 +388,8 @@ export function OriginalBoqPage() {
         <form className="original-boq-range-form" onSubmit={applyManualRange}><label className="original-boq-control-field"><span>Limit to Excel rows</span><input value={rowRangeDraft} placeholder={`1:${worksheet?.rowCount ?? 0}`} inputMode="numeric" aria-describedby="original-boq-range-help" onChange={(event) => setRowRangeDraft(event.target.value)} /></label><button type="submit" className="secondary-button">Apply range</button><small id="original-boq-range-help">Enter an inclusive range, or leave blank and apply to clear the row limit.</small></form>
         <form className="original-boq-range-form" onSubmit={addHiddenRange}><label className="original-boq-control-field"><span>Hide Excel row or range</span><input value={hideRangeDraft} placeholder="e.g. 12 or 12:20" inputMode="numeric" onChange={(event) => setHideRangeDraft(event.target.value)} /></label><button type="submit" className="secondary-button"><EyeOff aria-hidden="true" /> Hide</button></form>
         {(currentView.manualRange || currentView.hiddenRanges.length > 0 || currentView.search || currentView.filter !== 'all') && <div className="original-boq-active-filters" aria-label="Active row view filters">
-          {currentView.filter !== 'all' && <button type="button" className="original-boq-filter-chip" onClick={() => updateCurrentView({ filter: 'all' })}>{BOQ_ROW_FILTERS.find((item) => item.value === currentView.filter)?.label}<X aria-hidden="true" /></button>}
-          {currentView.search && <button type="button" className="original-boq-filter-chip" onClick={() => updateCurrentView({ search: '' })}>Search: {currentView.search}<X aria-hidden="true" /></button>}
+           {currentView.filter !== 'all' && <button type="button" className="original-boq-filter-chip" onClick={() => { setFilteredWorksheetRows(captureFilteredWorksheetRows({ statusFilter: 'all' })); updateCurrentView({ filter: 'all' }) }}>{BOQ_ROW_FILTERS.find((item) => item.value === currentView.filter)?.label}<X aria-hidden="true" /></button>}
+           {currentView.search && <button type="button" className="original-boq-filter-chip" onClick={() => { setFilteredWorksheetRows(captureFilteredWorksheetRows({ itemSearch: '' })); updateCurrentView({ search: '' }) }}>Search: {currentView.search}<X aria-hidden="true" /></button>}
           {currentView.manualRange && <button type="button" className="original-boq-filter-chip" onClick={() => updateCurrentView({ manualRange: null })}>Rows {currentView.manualRange.label}<X aria-hidden="true" /></button>}
           {currentView.hiddenRanges.map((range, index) => <button type="button" className="original-boq-filter-chip" key={`${range.label}:${index}`} onClick={() => updateCurrentView({ hiddenRanges: currentView.hiddenRanges.filter((_, rangeIndex) => rangeIndex !== index) })}>Hidden {range.label}<Eye aria-hidden="true" /><X aria-hidden="true" /></button>)}
         </div>}
@@ -406,7 +406,7 @@ export function OriginalBoqPage() {
     </div>
 
     <section className="original-boq-live-status" aria-label="Live BOQ pricing status">
-      <div className="original-boq-live-status-copy"><strong>Live from Cost Load &amp; Reports</strong><span>Rate = unit cost ÷ pricing factor ({effectivePricingFactor(project).toFixed(2)}). The saved workbook is not changed.</span></div>
+       <div className="original-boq-live-status-copy"><strong>Live from Cost Load &amp; Reports</strong><span>Rate = unit cost ÷ pricing factor ({displayPricingFactor(effectivePricingFactor(project))}). The saved workbook is not changed.</span></div>
       {worksheetIndex !== '' && Number(worksheetIndex) === metadata?.selectedSheetIndex && <div className="original-boq-live-counts" aria-live="polite"><span><strong>{livePreview.summary.priced}</strong> priced</span><span><strong>{livePreview.summary.unpriced}</strong> unpriced</span><span><strong>{livePreview.summary.conflict}</strong> conflicts</span><span><strong>{livePreview.summary.missing}</strong> missing</span></div>}
       <span className={`original-boq-save-state${saveStatus === 'Save failed' ? ' is-error' : saveStatus !== 'Saved' ? ' is-pending' : ''}`} role="status"><i aria-hidden="true" />{saveStatus === 'Saved' ? 'Saved' : saveStatus === 'Save failed' ? 'Save failed' : saveStatus === 'Saving...' ? 'Saving…' : 'Unsaved changes'}</span>
     </section>

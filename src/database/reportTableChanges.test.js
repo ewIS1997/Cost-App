@@ -6,6 +6,8 @@ import { duplicateProject, exportProjectSnapshot, importProjectAsNew, saveReport
 import { createBlankRow, createProjectRecord, createSheetRecord } from '../domain/normalization.js'
 import { planUnassignedReportAssignment } from '../domain/reportAssignment.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
+import { createBoqEntryRow, planBoqEntryAppend } from '../domain/boqEntryDraft.js'
+import { createReportMutationBase } from '../domain/reportMutationBase.js'
 
 const reportBase = (state) => ({
   projectId: state.project.id,
@@ -17,6 +19,108 @@ const deferred = () => {
   const promise = new Promise((done) => { resolve = done })
   return { promise, resolve }
 }
+
+test('BOQ entry appends once, persists, undoes/redoes, and survives backup/duplication', async () => {
+  await database.delete(); await database.open()
+  try {
+    const sheet = createSheetRecord('project', 'Destination', 0)
+    sheet.data.rows = [{ ...createBlankRow(), boqCode: 'OLD' }]
+    sheet.data.reportDescriptions = { OLD: 'Keep me' }
+    const other = createSheetRecord('project', 'Other', 1)
+    other.data.rows.push({ ...createBlankRow(), boqCode: 'OTHER' })
+    const assignmentKey = `legacy:${other.id}:OTHER`
+    const project = { ...createProjectRecord('Entry', sheet.id), id: 'project', boqCategoryDefinitions: [{ id: 'category', name: 'Existing category' }], boqCategoryAssignments: { [assignmentKey]: 'category' } }
+    await database.projects.put(project); await database.sheets.bulkAdd([sheet, other])
+    await useWorkspaceStore.getState().load(project.id)
+    const current = useWorkspaceStore.getState()
+    const rows = ['NEW-1', 'NEW-2'].map((boqCode) => ({ ...createBoqEntryRow(), boqCode, description: 'New work\nwrapped', unit: 'm', boqQty: '2.125' }))
+    const plan = planBoqEntryAppend({ project: current.project, sheets: current.sheets, rows, destinationSheetId: sheet.id })
+    await current.applyReportTableChanges({ project: current.project, sheets: [plan.sheet], expectedBase: createReportMutationBase(current.project, current.sheets) })
+    assert.equal(useWorkspaceStore.getState().reportUndoCount, 1)
+    assert.equal(useWorkspaceStore.getState().project.boqCategoryAssignments[assignmentKey], 'category')
+    assert.equal((await database.projects.get(project.id)).boqCategoryAssignments[assignmentKey], 'category')
+    assert.equal((await database.sheets.get(sheet.id)).data.rows.length, 3)
+    assert.deepEqual((await database.sheets.get(other.id)).data, other.data)
+    assert.equal(await useWorkspaceStore.getState().undoReportTableChange(), true)
+    assert.deepEqual((await database.sheets.get(sheet.id)).data, sheet.data)
+    assert.equal(await useWorkspaceStore.getState().redoReportTableChange(), true)
+    await useWorkspaceStore.getState().load(project.id, { force: true })
+    assert.equal(useWorkspaceStore.getState().sheets[0].data.reportDescriptions['NEW-1'], 'New work\nwrapped')
+    const snapshot = await exportProjectSnapshot(project.id)
+    const imported = await importProjectAsNew({ ...snapshot, backupType: 'boq-cost-load-project', schemaVersion: 7, exportedAt: new Date().toISOString(), rfiDocuments: snapshot.rfiDocuments ?? [], rfiImages: snapshot.rfiImages ?? [] })
+    const copy = await duplicateProject(project.id, 'Entry Copy')
+    for (const id of [imported.project.id, copy.project.id]) {
+      const copiedSheets = await database.sheets.where('projectId').equals(id).toArray()
+      const copied = copiedSheets.find((item) => item.name === 'Destination')
+      assert.equal(copied.data.rows.length, 3)
+      assert.equal(copied.data.reportDescriptions['NEW-2'], 'New work\nwrapped')
+    }
+  } finally { useWorkspaceStore.getState().clear(); database.close(); await database.delete() }
+})
+
+test('transaction-level stale report base aborts append without publishing rows/history', async () => {
+  await database.delete(); await database.open()
+  try {
+    const sheet = createSheetRecord('project', 'Destination', 0)
+    const project = { ...createProjectRecord('Entry', sheet.id), id: 'project' }
+    await database.projects.put(project); await database.sheets.put(sheet)
+    await useWorkspaceStore.getState().load(project.id)
+    const current = useWorkspaceStore.getState()
+    const base = createReportMutationBase(current.project, current.sheets)
+    const rows = [{ ...createBoqEntryRow(), boqCode: 'NEW', boqQty: '3' }]
+    const plan = planBoqEntryAppend({ project: current.project, sheets: current.sheets, rows, destinationSheetId: sheet.id })
+    const external = structuredClone(sheet)
+    external.data.rows.push({ ...createBlankRow(), boqCode: 'EXTERNAL' })
+    await database.sheets.put(external)
+    await assert.rejects(current.applyReportTableChanges({ project: current.project, sheets: [plan.sheet], expectedBase: base }), { code: 'REPORT_BASE_CHANGED' })
+    assert.deepEqual((await database.sheets.get(sheet.id)).data, external.data)
+    assert.equal(useWorkspaceStore.getState().reportUndoCount, 0)
+    assert.equal(useWorkspaceStore.getState().sheets[0].data.rows.length, 0)
+    await database.sheets.put(sheet)
+    await database.projects.put({ ...project, unassignedItems: [{ id: 'external', boqCode: 'OTHER', rows: [], description: '', remark: '' }] })
+    await assert.rejects(saveReportTableChanges({ project, sheets: [plan.sheet], expectedBase: base }), { code: 'REPORT_BASE_CHANGED' })
+    assert.equal((await database.sheets.get(sheet.id)).data.rows.length, 0)
+    await database.projects.put({ ...project, costRevisionState: 'released' })
+    await assert.rejects(saveReportTableChanges({ project, sheets: [plan.sheet], expectedBase: base }), /read-only/)
+  } finally { useWorkspaceStore.getState().clear(); database.close(); await database.delete() }
+})
+
+test('append to workbook-backed sheet keeps source records and bytes intact, including undo', async () => {
+  await database.delete(); await database.open()
+  try {
+    const sheet = createSheetRecord('project', 'Linked', 0)
+    sheet.data.rows.push({ ...createBlankRow(), boqCode: 'ORIGINAL', sourceItemId: 'source-1', boqQty: 1 })
+    const project = { ...createProjectRecord('Entry', sheet.id), id: 'project' }
+    const metadata = { sheetId: sheet.id, projectId: project.id, workbookId: 'workbook-1', references: [{ sourceItemId: 'source-1' }] }
+    await database.projects.put(project); await database.sheets.put(sheet)
+    await database.boqSheetWorkbooks.put(metadata)
+    await database.boqWorkbookBlobs.put({ workbookId: metadata.workbookId, projectId: project.id, blob: new Blob(['unchanged original']) })
+    await useWorkspaceStore.getState().load(project.id)
+    const current = useWorkspaceStore.getState()
+    const plan = planBoqEntryAppend({ project: current.project, sheets: current.sheets, rows: [{ ...createBoqEntryRow(), boqCode: 'NEW', boqQty: '4' }], destinationSheetId: sheet.id })
+    await current.applyReportTableChanges({ project: current.project, sheets: [plan.sheet], expectedBase: createReportMutationBase(current.project, current.sheets) })
+    const saved = await database.sheets.get(sheet.id)
+    assert.deepEqual(saved.data.rows[0], sheet.data.rows[0])
+    assert.equal(saved.data.rows[1].sourceItemId, undefined)
+    assert.deepEqual(await database.boqSheetWorkbooks.get(sheet.id), metadata)
+    assert.equal(await (await database.boqWorkbookBlobs.get(metadata.workbookId)).blob.text(), 'unchanged original')
+    assert.equal(await useWorkspaceStore.getState().undoReportTableChange(), true)
+    assert.equal((await database.sheets.get(sheet.id)).data.rows.length, 1)
+    assert.equal(await useWorkspaceStore.getState().redoReportTableChange(), true)
+  } finally { useWorkspaceStore.getState().clear(); database.close(); await database.delete() }
+})
+
+test('content-based Reports save preserves concurrent sheet metadata changes', async () => {
+  await database.delete(); await database.open()
+  try {
+    const sheet = createSheetRecord('project', 'Original name', 0)
+    const project = { ...createProjectRecord('Entry', sheet.id), id: 'project' }
+    await database.projects.put(project); await database.sheets.put({ ...sheet, name: 'Renamed externally' })
+    const plan = planBoqEntryAppend({ project, sheets: [sheet], rows: [{ ...createBoqEntryRow(), boqCode: 'NEW', boqQty: '1' }], destinationSheetId: sheet.id })
+    await saveReportTableChanges({ project, sheets: [plan.sheet], expectedBase: createReportMutationBase(project, [sheet]) })
+    assert.equal((await database.sheets.get(sheet.id)).name, 'Renamed externally')
+  } finally { database.close(); await database.delete() }
+})
 
 test('saves sheet assignment, project item removal, and image ownership in one transaction', async () => {
   await database.delete()
@@ -236,6 +340,46 @@ test('Report-level undo and redo restore project items and worksheet rows togeth
     database.close()
     await database.delete()
   }
+})
+
+test('Reports transfers legacy category atomically on full sheet move, undo, redo and reopen', async () => {
+  await database.delete(); await database.open()
+  try {
+    const first = createSheetRecord('project', 'First', 0)
+    const second = createSheetRecord('project', 'Second', 1)
+    const rows = [{ ...createBlankRow(), id: 'row-one', boqCode: 'A' }, { ...createBlankRow(), id: 'row-two', boqCode: 'A' }]
+    first.data.rows = rows
+    const source = `legacy:${first.id}:A`, destination = `legacy:${second.id}:A`
+    const project = { ...createProjectRecord('Project', first.id), id: 'project', boqCategoryDefinitions: [{ id: 'doors', name: 'Doors' }], boqCategoryAssignments: { [source]: 'doors' } }
+    await database.projects.put(project); await database.sheets.bulkAdd([first, second])
+    await useWorkspaceStore.getState().load(project.id)
+    const base = reportBase(useWorkspaceStore.getState())
+    const nextSheets = [{ ...first, data: { ...first.data, rows: [] } }, { ...second, data: { ...second.data, rows } }]
+    await useWorkspaceStore.getState().applyReportTableChanges({ project, sheets: nextSheets, expectedBase: base })
+    assert.deepEqual((await database.projects.get(project.id)).boqCategoryAssignments, { [destination]: 'doors' })
+    await useWorkspaceStore.getState().undoReportTableChange()
+    assert.deepEqual((await database.projects.get(project.id)).boqCategoryAssignments, { [source]: 'doors' })
+    await useWorkspaceStore.getState().redoReportTableChange()
+    assert.deepEqual((await database.projects.get(project.id)).boqCategoryAssignments, { [destination]: 'doors' })
+    await useWorkspaceStore.getState().load(project.id, { force: true })
+    assert.deepEqual(useWorkspaceStore.getState().project.boqCategoryAssignments, { [destination]: 'doors' })
+  } finally { await useWorkspaceStore.getState().clear(); database.close(); await database.delete() }
+})
+
+test('a conflicting destination category aborts a Reports move without changing rows or assignments', async () => {
+  await database.delete(); await database.open()
+  try {
+    const first = createSheetRecord('project', 'First', 0)
+    const second = createSheetRecord('project', 'Second', 1)
+    const row = { ...createBlankRow(), id: 'moving-row', boqCode: 'A' }
+    first.data.rows = [row]
+    const project = { ...createProjectRecord('Project', first.id), id: 'project', boqCategoryDefinitions: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], boqCategoryAssignments: { [`legacy:${first.id}:A`]: 'a', [`legacy:${second.id}:A`]: 'b' } }
+    await database.projects.put(project); await database.sheets.bulkAdd([first, second])
+    await assert.rejects(saveReportTableChanges({ project, sheets: [{ ...first, data: { ...first.data, rows: [] } }, { ...second, data: { ...second.data, rows: [row] } }] }), /different category/)
+    assert.deepEqual((await database.projects.get(project.id)).boqCategoryAssignments, project.boqCategoryAssignments)
+    assert.equal((await database.sheets.get(first.id)).data.rows.length, 1)
+    assert.equal((await database.sheets.get(second.id)).data.rows.length, 0)
+  } finally { database.close(); await database.delete() }
 })
 
 test('an in-flight Report save refuses worksheet edits and navigation', async () => {

@@ -35,6 +35,7 @@ export function createSaveCoordinator(saveSheetAndProjectTimestamp, saveSheetsAn
           if (!entry.dirty && !groupForSheet(pendingSnapshot.sheet.id)) status(entry, 'Saved')
         } catch (error) {
           if (!entry.latest) entry.latest = pendingSnapshot
+          else if (entry.latest.intent && pendingSnapshot.intent) entry.latest.intent = combineDeletionIntents(pendingSnapshot.intent, entry.latest.intent)
           else if (!entry.latest.intent) entry.latest.intent = pendingSnapshot.intent
           entry.dirty = true
           status(entry, 'Save failed', error)

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Modal } from '../../components/Modal.jsx'
 import { loadBoqExportSnapshot } from '../../database/boqRepository.js'
 import { useWorkspaceStore } from '../../stores/workspaceStore.js'
-import { planBoqPricing } from './boqPricing.js'
+import { displayPricingFactor, planBoqPricing } from './boqPricing.js'
 import { buildBoqPricedWorkbook, haveSameBlobBytes, inspectBoqPricedExport, pricedBoqFilename } from './boqPricedExport.js'
 import { EXPORT_REVIEW_FILTERS, filterExportReviewEntries, formatExportPriceForStatus, getDownloadActionLabel, getExportOutcome, getExportReviewRange, getExportStatusLabel } from './boqPricedExportPresentation.js'
 
@@ -156,7 +156,8 @@ export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
 
         <details className="priced-boq-pricing-details">
           <summary>Pricing details</summary>
-          <p><strong>Pricing Factor:</strong> {pricing.pricingFactor.toFixed(2)}</p>
+           <p><strong>Pricing Factor:</strong> {displayPricingFactor(pricing.pricingFactor)}</p>
+          <p>When resource rows for an item have different BOQ quantities, Unit Cost is calculated as the sum of the resource row total costs divided by the largest resource BOQ quantity. The exported Amount uses the original BOQ quantity.</p>
           <p>{pricing.roundingPolicy}</p>
         </details>
 

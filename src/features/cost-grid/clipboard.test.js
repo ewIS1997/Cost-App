@@ -23,14 +23,14 @@ test('rejects paste extending beyond the final worksheet column', () => {
 test('cell and row copying preserve expressions and calculate derived columns including zero', () => {
   const row = { id: 'one', resource: 'Work', rate: 0, expressions: { rate: '2-2' }, cqbi: 2, cr: 3, boqQty: 5, override: null }
   const incomplete = { id: 'two', resource: 'Later', rate: null, cqbi: null, cr: 3, boqQty: null, override: null }
-  const columns = ['resource', 'rate', 'cost', 'usedCost', 'totalCost'].map((key) => ({ key }))
+  const columns = ['resource', 'rate', 'cost', 'totalCost'].map((key) => ({ key }))
   const rowModel = [{ original: row }, null, { original: incomplete }]
   assert.equal(clipboardCellValue(row, 'rate'), '2-2')
-  assert.deepEqual(buildCellClipboardMatrix(rowModel, columns, { top: 0, bottom: 2, left: 1, right: 4 }), [
-    ['2-2', 0, 0, 0], ['', '', '', ''],
+  assert.deepEqual(buildCellClipboardMatrix(rowModel, columns, { top: 0, bottom: 2, left: 1, right: 3 }), [
+    ['2-2', 0, 0], ['', '', ''],
   ])
   assert.deepEqual(buildRowClipboardMatrix([incomplete, row], columns), [
-    ['Later', '', '', '', ''], ['Work', '2-2', 0, 0, 0],
+    ['Later', '', '', ''], ['Work', '2-2', 0, 0],
   ])
   assert.deepEqual(buildCellClipboardMatrix(rowModel, columns, null), [])
 })

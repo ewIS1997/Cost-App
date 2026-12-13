@@ -36,11 +36,15 @@ export function copyResourcesToBoq(sourceRows, destinationRows, destinationCode,
   const destinationQuantity = getInheritedBoqQuantity(destinationRows)
   const destinationCqbi = preserveDestinationCqbi ? getInheritedCqbi(destinationRows) : null
   return sourceRows.map((row, index) => {
-    const copy = { ...row, id: destinationRowIds[index] ?? createRowId(), boqCode: destinationCode,
+    const copy = { ...row, id: destinationRowIds[index] ?? createRowId(), boqCode: destinationCode, override: null,
       ...(destinationRows[0]?.sourceItemId ? { sourceItemId: destinationRows[0].sourceItemId } : {}),
       ...(preserveDestinationCqbi ? { cqbi: destinationCqbi } : {}),
       boqQty: row.boqQty !== null && row.boqQty !== sourceQuantity ? row.boqQty : destinationQuantity }
     if (!destinationRows[0]?.sourceItemId) delete copy.sourceItemId
+    if (copy.expressions) {
+      copy.expressions = Object.fromEntries(Object.entries(copy.expressions).filter(([key]) => key !== 'override'))
+      if (!Object.keys(copy.expressions).length) delete copy.expressions
+    }
     return copy
   })
 }

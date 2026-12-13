@@ -22,7 +22,7 @@ test('community-centre sample is valid and provides the intended review cases', 
   assert.equal(summary.missingCostCount, 1)
   assert.equal(summary.missingQuantityCount, 1)
   assert.equal(summary.incompleteCount, 2)
-  assert.equal(summary.overriddenCount, 2)
+  assert.equal(Object.hasOwn(summary, 'overriddenCount'), false)
 
   const resourceRows = sheets.flatMap((sheet) => sheet.data.rows)
   const rowTotal = resourceRows.reduce((total, row) => total + (getRowDerivedValues(row).totalCost ?? 0), 0)
@@ -36,5 +36,6 @@ test('community-centre sample is valid and provides the intended review cases', 
   assert.equal(tileSupply.boqQty, 172)
   assert.equal(tileSupply.cqbi, 1)
   assert.equal(getRowDerivedValues(tileSupply).totalCost, 4472)
-  assert.ok(resourceRows.some((row) => row.override === 0))
+  assert.ok(resourceRows.some((row) => row.rate === 0))
+  assert.ok(resourceRows.every((row) => row.override === null))
 })

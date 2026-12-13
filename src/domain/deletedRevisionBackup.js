@@ -60,6 +60,8 @@ export function validateDeletedProjectRevisionBackups(entries, projects, familie
   if (!Array.isArray(entries)) return ['Deleted revisions must be an array.']
   const familyById = new Map(families.map((family) => [family.id, family]))
   const projectIds = new Set(projects.map((project) => project.id))
+  const deletedFamilyById = new Map(entries.filter((entry) => entry && typeof entry.revisionId === 'string')
+    .map((entry) => [entry.revisionId, entry.familyId]))
   const deletedIds = new Set(), deletedNumbers = new Set()
   for (const entry of entries) {
     const project = entry?.project, records = entry?.records
@@ -74,7 +76,8 @@ export function validateDeletedProjectRevisionBackups(entries, projects, familie
       continue
     }
     deletedIds.add(entry.revisionId); deletedNumbers.add(numberKey)
-    if (entry.wasSelected && !projects.some((live) => live.id === entry.selectedSurvivorId && (live.revisionFamilyId ?? live.id) === entry.familyId)) errors.push(`Deleted revision ${entry.revisionId} has an invalid selected survivor.`)
+    if (entry.wasSelected && !projects.some((live) => live.id === entry.selectedSurvivorId && (live.revisionFamilyId ?? live.id) === entry.familyId)
+      && deletedFamilyById.get(entry.selectedSurvivorId) !== entry.familyId) errors.push(`Deleted revision ${entry.revisionId} has an invalid selected survivor.`)
     for (const collection of Object.keys(RECORD_KEYS)) {
       if (!Array.isArray(records[collection])) errors.push(`Deleted revision ${entry.revisionId} has an invalid ${collection} collection.`)
       else {

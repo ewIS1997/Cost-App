@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createBlankRow, createProjectRecord, createSheetRecord } from './normalization.js'
 import { planUnassignedReportAssignment } from './reportAssignment.js'
+import { createProjectSummaryRows } from './reportRows.js'
 
 function fixture({ imported = false } = {}) {
   const source = createSheetRecord('project', 'Source', 0)
@@ -25,11 +26,25 @@ test('assigns all selected items and preserves rows, report text, and attachment
   assert.equal(state.unassignedItems.length, 1)
 })
 
+test('moving an unassigned legacy item preserves its BOQ category under the destination identity', () => {
+  const state = fixture()
+  state.project.boqCategoryDefinitions = [{ id: 'doors', name: 'Doors' }]
+  state.project.boqCategoryAssignments = { [`unassigned:${state.item.id}`]: 'doors' }
+  const result = planUnassignedReportAssignment({ ...state, selectedItemIds: [state.item.id], destinationSheetId: state.destination.id })
+  assert.deepEqual(result.boqCategoryAssignments, { [`legacy:${state.destination.id}:CW-1`]: 'doors' })
+  assert.equal(state.project.boqCategoryAssignments[`unassigned:${state.item.id}`], 'doors')
+})
+
 test('preserves imported identity and rejects stale, invalid, colliding, or conflicting assignments', () => {
   const state = fixture({ imported: true })
+  state.item.boqUnit = 'm²'
+  state.row.unit = 'hr'
   const result = planUnassignedReportAssignment({ ...state, selectedItemIds: [state.item.id], destinationSheetId: state.destination.id })
   assert.equal(result.sheets[1].data.rows[0].sourceItemId, 'imported-item')
   assert.equal(result.sheets[1].data.reportItemText['imported-item'].description, 'Work')
+  assert.equal(result.sheets[1].data.reportItemText['imported-item'].unit, 'm²')
+  assert.equal(createProjectSummaryRows(result.sheets).find((item) => item.sourceItemId === 'imported-item').unit, 'm²')
+  assert.equal(createProjectSummaryRows([], [state.item])[0].unit, 'm²')
 
   assert.throws(() => planUnassignedReportAssignment({ ...state, selectedItemIds: ['missing'], destinationSheetId: state.destination.id }), /changed/)
   assert.throws(() => planUnassignedReportAssignment({ ...state, selectedItemIds: [state.item.id], destinationSheetId: 'missing' }), /no longer exists/)

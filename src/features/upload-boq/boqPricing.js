@@ -1,7 +1,11 @@
-import { getUsedCost } from '../../domain/calculations.js'
+import { getCost } from '../../domain/calculations.js'
 
 export function effectivePricingFactor(project) {
   return project?.pricingFactor ?? 1
+}
+
+export function displayPricingFactor(value) {
+  return String(value)
 }
 
 export function validatePricingFactor(value) {
@@ -34,6 +38,49 @@ export function roundCurrency(value) {
   return result
 }
 
+function calculateImportedItemUnitCost(rows, importedBoqQty) {
+  if (!rows.length || typeof importedBoqQty !== 'number' || !Number.isFinite(importedBoqQty)
+    || rows.some((row) => typeof row.boqQty !== 'number' || !Number.isFinite(row.boqQty))) {
+    return { reason: 'Resource quantities and the imported BOQ quantity must be finite numbers.' }
+  }
+
+  const resourceQuantities = rows.map((row) => row.boqQty)
+  const quantitiesAreEqual = resourceQuantities.every((quantity) => quantity === resourceQuantities[0])
+  if (quantitiesAreEqual && resourceQuantities[0] !== importedBoqQty) {
+    return { reason: 'Resource quantities must match the imported BOQ quantity when all resource quantities are equal.' }
+  }
+
+  const costs = rows.map(getCost)
+  if (costs.some((cost) => typeof cost !== 'number' || !Number.isFinite(cost))) {
+    return { unpriced: true, reason: 'One or more resource rows have no finite cost.' }
+  }
+
+  const rowTotalCosts = rows.map((row, index) => costs[index] * row.boqQty)
+  if (rowTotalCosts.some((totalCost) => !Number.isFinite(totalCost))) {
+    return { reason: 'Item pricing arithmetic exceeds the supported numeric range.' }
+  }
+
+  const totalResourceCost = rowTotalCosts.reduce((sum, totalCost) => sum + totalCost, 0)
+  const maxBoqQty = resourceQuantities.reduce((maximum, quantity) => Math.max(maximum, quantity), -Infinity)
+  if (!Number.isFinite(totalResourceCost)) {
+    return { reason: 'Item pricing arithmetic exceeds the supported numeric range.' }
+  }
+
+  if (quantitiesAreEqual) {
+    // Equal zero quantities retain the existing behavior: sum unit costs directly.
+    const finalUnitCost = costs.reduce((sum, cost) => sum + cost, 0)
+    return Number.isFinite(finalUnitCost)
+      ? { finalUnitCost }
+      : { reason: 'Item pricing arithmetic exceeds the supported numeric range.' }
+  }
+
+  if (maxBoqQty === 0) return { reason: 'The largest resource BOQ quantity must be nonzero when resource quantities differ.' }
+  const finalUnitCost = totalResourceCost / maxBoqQty
+  return Number.isFinite(finalUnitCost)
+    ? { finalUnitCost }
+    : { reason: 'Item pricing arithmetic exceeds the supported numeric range.' }
+}
+
 export function planBoqPricing({ project, sheets, metadata }) {
   const pricingFactor = validatePricingFactor(effectivePricingFactor(project))
   const locations = new Map()
@@ -60,10 +107,9 @@ export function planBoqPricing({ project, sheets, metadata }) {
     const text = entry.kind === 'assigned' ? entry.sheet.data.reportItemText?.[reference.sourceItemId] : entry.item
     base.currentBoqCode = entry.kind === 'assigned' ? rows[0]?.boqCode ?? '' : entry.item.boqCode
     base.remark = text?.remark ?? ''
-    if (!rows.length || rows.some((row) => typeof row.boqQty !== 'number' || !Number.isFinite(row.boqQty) || row.boqQty !== reference.importBoqQty)) return { ...base, reason: 'Resource quantities must be numeric and match the imported BOQ quantity.' }
-    const costs = rows.map(getUsedCost)
-    if (costs.some((cost) => typeof cost !== 'number' || !Number.isFinite(cost))) return { ...base, status: 'unpriced', reason: 'One or more resource rows have no finite used cost.' }
-    const finalUnitCost = costs.reduce((sum, cost) => sum + cost, 0)
+    const itemCost = calculateImportedItemUnitCost(rows, reference.importBoqQty)
+    if (itemCost.reason) return { ...base, status: itemCost.unpriced ? 'unpriced' : 'conflict', reason: itemCost.reason }
+    const { finalUnitCost } = itemCost
     const unroundedUnitPrice = finalUnitCost / pricingFactor
     const unroundedTotalAmount = unroundedUnitPrice * reference.importBoqQty
     if (!Number.isFinite(finalUnitCost) || !Number.isFinite(unroundedUnitPrice) || !Number.isFinite(unroundedTotalAmount)) return { ...base, reason: 'Item pricing arithmetic exceeds the supported numeric range.' }

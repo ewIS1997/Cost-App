@@ -27,6 +27,16 @@ test('Replace substitutes item rows at the original position and preserves unrel
   assert.deepEqual(result.rows.map((item) => item.id).slice(1, 3), ['new-1', 'new-2'])
 })
 
+test('new snapshots and applied legacy assemblies retain a null override key', () => {
+  const source = row('source', 'SRC', 'Concrete', { override: 999 })
+  const snapshot = createAssemblySnapshot({ projectId: 'p', name: 'Standard', sourceSheetName: 'Source', sourceBoqCode: 'SRC', sourceRows: [source] })
+  assert.equal(snapshot.rows[0].override, null)
+  const destination = sheet('s1', 'Sheet', [row('destination', 'A', 'Existing')])
+  const applied = applyAssemblyToSheet({ sheet: destination, assembly: assembly([line('Concrete', { override: 999 })]), destinationCode: 'A', createRowId: () => 'new' })
+  assert.equal(applied.rows[0].override, null)
+  assert.equal(source.override, 999)
+})
+
 test('Append retains target rows and appends assembly lines after the target item', () => {
   const destination = sheet('s1', 'Sheet A', [row('d1', 'B.01', 'Existing 1'), row('other', 'X', 'Unrelated'), row('d2', 'B.01', 'Existing 2')])
   const result = applyAssemblyToSheet({ sheet: destination, assembly: assembly([line('Added')]), destinationCode: 'B.01', mode: 'append', createRowId: () => 'new' })

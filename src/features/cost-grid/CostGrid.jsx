@@ -6,11 +6,12 @@ import { useTable, tableFeatures } from '@tanstack/react-table'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { ConfirmDialog } from '../../components/Modal.jsx'
 import { COLUMN_DEFINITIONS } from '../../domain/columns.js'
-import { COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN, DEFAULT_FILTER, FILL_CELL_LIMIT, ROW_LIMIT } from '../../domain/constants.js'
+import { COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN, DEFAULT_FILTER, FILL_CELL_LIMIT, REMARK_LIMIT, RESOURCE_LIMIT, ROW_LIMIT } from '../../domain/constants.js'
 import { formatNumber, getRowDerivedValues } from '../../domain/calculations.js'
 import { summarizeBoqItemCosts } from '../../domain/boqItemCostSummary.js'
 import { createBlankRow, createId, normalizeBoqCode } from '../../domain/normalization.js'
 import { updateWorksheetRowRate } from '../../domain/worksheetRates.js'
+import { writeReportDescription } from '../../domain/reportDescriptions.js'
 import { isImageTargetCurrent, prepareImageAttachment, normalizeAttachmentCode } from '../../domain/imageAttachments.js'
 import { getInsertionValuesFromRow, getProjectionValue, projectVisibleRowIds } from '../../domain/projection.js'
 import { FilterMenu } from '../filtering/FilterMenu.jsx'
@@ -25,22 +26,29 @@ import { useGridInteraction } from './useGridInteraction.js'
 import { buildCellClipboardMatrix, buildRowClipboardMatrix, classifyClipboardPaste, clipboardCellValue, getPasteTargets, parseClipboardText, serializeClipboardMatrix } from './clipboard.js'
 import { collectFindMatches, replaceText } from './gridFind.js'
 import { applyParsedEdit, editCellText, editText, parseEdit, textFields, updateEditableCell } from './gridEdit.js'
-import { imageAttachmentsByCode as groupImageAttachments, lastVisibleIndexByCode as indexLastVisibleRows, rowLayoutSignatures as getRowLayoutSignatures, selectionSummary as getSelectionSummary, visibleBoqGroups as groupVisibleBoqRows } from './gridViewModel.js'
+import { boqItemHeaders, imageAttachmentsByCode as groupImageAttachments, lastVisibleIndexByCode as indexLastVisibleRows, rowLayoutSignatures as getRowLayoutSignatures, selectionSummary as getSelectionSummary, visibleBoqGroups as groupVisibleBoqRows } from './gridViewModel.js'
 import { FindReplaceDialog } from './FindReplaceDialog.jsx'
 import { findDirectionalEdge, isBlankCell } from './gridNavigation.js'
+import { cellEditorAction, isGridEditorTarget } from './gridEditorEvents.js'
 import { gridPositionKey, readGridPosition as readStoredGridPosition, writeGridPosition as writeStoredGridPosition } from './gridPosition.js'
 import { firstCqbiByBoqCode, unitCostPerCqbi } from './boqUnitCostPerCqbi.js'
 import { executeResourceReplacement } from './executeResourceReplacement.js'
+import { BoqCategoryPicker } from '../boq-categories/BoqCategoryPicker.jsx'
+import { costCategoryKeys } from '../../domain/boqCategorySelection.js'
+import { insertBoqRows } from '../../domain/bulkBoq.js'
+import { SmartWritingProvider } from '../smart-writing/SmartWritingProvider.jsx'
+import { SmartTextarea } from '../smart-writing/SmartTextarea.jsx'
+import { addCellRange } from './gridViewModel.js'
 
 const coreFeatures = tableFeatures({})
 const UNIT_SUGGESTIONS = ['kg', 'sheet', 'liter', 'm²', 'm³', 'm', 'pcs', 'ton']
 const INPUT_NUMBER_DISPLAY_DECIMALS = 4
 const valueFor = (row, key, preferences) => {
   const derived = getRowDerivedValues(row)
-  if (['cost', 'usedCost', 'boqQty', 'totalCost'].includes(key)) {
+  if (['cost', 'boqQty', 'totalCost'].includes(key)) {
     return formatNumber(derived[key], { decimals: key === 'boqQty' ? preferences?.quantityDecimals : preferences?.costDecimals, useGrouping: preferences?.useGrouping })
   }
-  if (['cqbi', 'cr', 'rate', 'override'].includes(key)) {
+  if (['cqbi', 'cr', 'rate'].includes(key)) {
     return formatNumber(row[key], { decimals: INPUT_NUMBER_DISPLAY_DECIMALS, useGrouping: preferences?.useGrouping })
   }
   return row[key] ?? ''
@@ -49,7 +57,7 @@ function activeFilter(filter = {}) {
   return Boolean(filter.search || filter.condition || filter.selected !== null)
 }
 
-export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjection, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, onRequestReportRemark, showImages = true, onAddFirstRow, onImportExcel, importExcelDisabled = false, importExcelDisabledReason = '', onUploadBoq, uploadBoqDisabled = false, uploadBoqDisabledReason = '' }) {
+export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjection, showHistoryControls = true, actionsRef, onSelectionSummary, onRequestSaveAssembly, onRequestReportRemark, showImages = true, showBoqHeaders = false, onAddFirstRow, onImportExcel, importExcelDisabled = false, importExcelDisabledReason = '', onUploadBoq, uploadBoqDisabled = false, uploadBoqDisabledReason = '' }) {
   const preferences=useUiStore((state)=>state.preferences)
   const project = useWorkspaceStore((state) => state.project)
   const projectId = project?.id
@@ -78,6 +86,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   const rowClipboardRef = useRef(null)
   const cellClipboardRef = useRef(null)
   const dragSelectionRef = useRef(false)
+  const [extraCells, setExtraCells] = useState(null)
   const fillDragRef = useRef(null)
   const fillLayoutRef = useRef(null)
   const [dragSelecting, setDragSelecting] = useState(false)
@@ -85,6 +94,9 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   const [resizePreview, setResizePreview] = useState(null)
   const [openFilterKey, setOpenFilterKey] = useState(null)
   const [editor, setEditor] = useState(null)
+  const [boqHeaderEditor, setBoqHeaderEditor] = useState(null)
+  const boqHeaderEditorRef = useRef(null)
+  const boqHeaderEditPendingRef = useRef(false)
   const [activeSuggestion, setActiveSuggestion] = useState(-1)
   const [suggestionPosition, setSuggestionPosition] = useState(null)
   const [findOpen, setFindOpen] = useState(false)
@@ -104,6 +116,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   const [status, setStatus] = useState('')
   const [costSummaryTooltip, setCostSummaryTooltip] = useState(null)
   const [assemblyContextMenu, setAssemblyContextMenu] = useState(null)
+  const [categoryTargets, setCategoryTargets] = useState(null)
   const [focusAfterInsertId, setFocusAfterInsertId] = useState(null)
   const [selectedRowIds, setSelectedRowIds] = useState([])
   const [rowSelectionAnchorId, setRowSelectionAnchorId] = useState(null)
@@ -213,7 +226,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
         if (new Set(rows.map((row) => row.sourceItemId ?? 'legacy')).size > 1) { notify(`BOQ ${code} identifies multiple imported items. Resource copy is unavailable for this ambiguous code.`, 'warning'); return }
         resourceClipboardRef.current = { sourceCode: code, rows: rows.map((row) => ({
           resource: row.resource, cqbi: row.cqbi, unit: row.unit, cr: row.cr, rate: row.rate,
-          override: row.override, boqQty: row.boqQty, remark: row.remark,
+          override: null, boqQty: row.boqQty, remark: row.remark,
         })) }
         notify(`Copied ${rows.length} resource${rows.length === 1 ? '' : 's'} from BOQ ${code}.`)
         return
@@ -252,10 +265,11 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   }, [sheet.id, sheet.data.rows, projectId])
 
   const visibleColumnDefinitions = useMemo(() => COLUMN_DEFINITIONS
-    .filter((column) => !sheet.data.hiddenColumnKeys.includes(column.key)), [sheet.data.hiddenColumnKeys])
+    .filter((column) => !column.retired && !sheet.data.hiddenColumnKeys.includes(column.key)), [sheet.data.hiddenColumnKeys])
   const columns = useMemo(() => visibleColumnDefinitions
-    .map((column) => ({
+    .map((column, visibleIndex) => ({
       ...column,
+      letter: String.fromCharCode(65 + visibleIndex),
       size: resizePreview?.index === column.index ? resizePreview.width : sheet.data.columnWidths[column.index],
     })), [visibleColumnDefinitions, sheet.data.columnWidths, resizePreview])
   const filters = sheet.data.filters
@@ -266,7 +280,8 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   const visibleRows = useMemo(() => visibleIds.map((id) => rowsById.get(id)).filter(Boolean), [visibleIds, rowsById])
   const lastVisibleIndexByCode = useMemo(() => indexLastVisibleRows(visibleRows), [visibleRows])
   const imageAttachmentsByCode = useMemo(() => groupImageAttachments(imageAttachments), [imageAttachments])
-  const rowLayoutSignatures = useMemo(() => getRowLayoutSignatures(visibleRows, showImages, lastVisibleIndexByCode, imageAttachmentsByCode), [visibleRows, showImages, lastVisibleIndexByCode, imageAttachmentsByCode])
+  const boqHeaders = useMemo(() => showBoqHeaders ? boqItemHeaders(visibleRows, sheet.data) : null, [showBoqHeaders, visibleRows, sheet.data])
+  const rowLayoutSignatures = useMemo(() => getRowLayoutSignatures(visibleRows, showImages, lastVisibleIndexByCode, imageAttachmentsByCode, boqHeaders), [visibleRows, showImages, lastVisibleIndexByCode, imageAttachmentsByCode, boqHeaders])
   const visibleBoqGroups = useMemo(() => groupVisibleBoqRows(visibleRows), [visibleRows])
   const tableColumns = useMemo(() => columns.map((column) => ({
     id: column.key,
@@ -280,9 +295,13 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   const rowIndexById = useMemo(() => new Map(rowModel.map((row, index) => [row.id, index])), [rowModel])
   const gutterWidth = Math.max(32, String(Math.max(1, rowModel.length)).length * 8 + 14)
   const selectedRowIdSet = useMemo(() => new Set(selectedRowIds), [selectedRowIds])
+  const categorySelection = costCategoryKeys({ selectedIds: selectedRowIds, visibleIds, rows: sheet.data.rows, sheetId: sheet.id })
+  const categoryKeysForRow = (rowId) => costCategoryKeys({ selectedIds: selectedRowIds, visibleIds, rows: sheet.data.rows, sheetId: sheet.id, clickedId: rowId })
+  const openCategoryPicker = (keys, anchor) => { if (keys.length) setCategoryTargets({ keys, anchor }) }
   const rowHeight=useUiStore((state)=>state.preferences?.density==='compact'?24:32)
   const previousRowLayoutRef = useRef(null)
   const previousRowHeightRef = useRef(rowHeight)
+  const previousShowBoqHeadersRef = useRef(showBoqHeaders)
   const virtualizer = useVirtualizer({
     count: rowModel.length,
     getScrollElement: () => parentRef.current,
@@ -302,11 +321,14 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     setActiveCell: setActive,
     setAnchorCell: setAnchor,
     setExtentCell: setExtent,
-    selectionBounds,
-    isSelected: selected,
+    selectionBounds: rectangle,
+    isSelected: inRectangle,
     anchorCell: selectionAnchor,
     extentCell: selectionExtent,
   } = useGridInteraction(sheet.id, rowModel, columns, restorePosition)
+  // Disjoint selections are visual only; never edit the rectangle spanning the gaps.
+  const selectionBounds = extraCells ? null : rectangle
+  const selected = extraCells ? (id, key) => Boolean(extraCells.get(id)?.has(key)) : inRectangle
   const selectionSnapshot = { active, anchor: selectionAnchor, extent: selectionExtent }
   const selectionSnapshotRef = useRef(selectionSnapshot)
   selectionSnapshotRef.current = selectionSnapshot
@@ -322,7 +344,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     document.addEventListener('keydown', close, true)
     return () => { window.cancelAnimationFrame(focusFrame); document.removeEventListener('pointerdown', close, true); document.removeEventListener('keydown', close, true) }
   }, [assemblyContextMenu])
-  const selectionSummary = useMemo(() => getSelectionSummary(selectedRowIds, selectionBounds, rowModel, columns), [selectedRowIds, selectionBounds, rowModel, columns])
+  const selectionSummary = useMemo(() => getSelectionSummary(selectedRowIds, selectionBounds, rowModel, columns, extraCells), [selectedRowIds, selectionBounds, rowModel, columns, extraCells])
   useEffect(() => { onSelectionSummary?.(selectionSummary) }, [onSelectionSummary, selectionSummary])
   const writeGridPosition = useCallback(() => {
     if (restorePendingRef.current) return
@@ -426,8 +448,14 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     ? columns.reduce((lastEditable, column, index) => index >= selectionBounds.left && index <= selectionBounds.right && column.editable ? index : lastEditable, -1)
     : -1
   const editorColumnKey = editor?.cell.columnKey
+  const vocabularyKey = boqHeaderEditor ? 'description' : active?.columnKey
+  const vocabulary = useMemo(() => {
+    if (vocabularyKey === 'description') return [...Object.values(sheet.data.reportDescriptions ?? {}), ...Object.values(sheet.data.reportItemText ?? {}).map(item => item.description)].filter(Boolean)
+    if (!['resource', 'remark'].includes(vocabularyKey)) return []
+    return [...new Set(sheet.data.rows.map(row => row[vocabularyKey]).filter(Boolean))]
+  }, [sheet.data, vocabularyKey])
   const suggestionValues = useMemo(() => {
-    if (!editor) return []
+    if (!editor || ['resource', 'remark'].includes(editorColumnKey)) return []
     if (editorColumnKey === 'unit') {
       const query = editor.text.trim().toLocaleLowerCase()
       return UNIT_SUGGESTIONS.filter((value) => !query || (value.toLocaleLowerCase().startsWith(query) && value.toLocaleLowerCase() !== query)).slice(0, 8)
@@ -580,6 +608,31 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     virtualizer.measure()
     parentRef.current?.querySelectorAll('[data-index]').forEach((element) => virtualizer.measureElement(element))
   }, [rowHeight, virtualizer])
+  useLayoutEffect(() => {
+    if (previousShowBoqHeadersRef.current === showBoqHeaders) return
+    previousShowBoqHeadersRef.current = showBoqHeaders
+    virtualizer.measure()
+    parentRef.current?.querySelectorAll('[data-index]').forEach((element) => virtualizer.measureElement(element))
+  }, [showBoqHeaders, virtualizer])
+  useLayoutEffect(() => {
+    const textarea = boqHeaderEditorRef.current
+    if (!textarea) return
+    textarea.style.height = 'auto'
+    textarea.style.height = `${textarea.scrollHeight}px`
+    const rowElement = textarea.closest('[data-index]')
+    if (rowElement) virtualizer.measureElement(rowElement)
+  }, [boqHeaderEditor, virtualizer])
+
+  const finishBoqHeaderEdit = (save) => {
+    if (!boqHeaderEditPendingRef.current) return
+    boqHeaderEditPendingRef.current = false
+    if (save && !projectReadOnly && boqHeaderEditor.text !== boqHeaderEditor.header.description) {
+      try {
+        mutateSheet(sheet.id, (draft) => writeReportDescription(draft, boqHeaderEditor.header.code, boqHeaderEditor.text, boqHeaderEditor.header.sourceItemId))
+      } catch (error) { notify(error.message, 'error') }
+    }
+    setBoqHeaderEditor(null)
+  }
   useEffect(() => {
     if (editor && editor.source !== 'formula') {
       const element = editorRef.current
@@ -606,8 +659,17 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     setActiveSuggestion(-1)
     if (!editor || !suggestionValues.length || !editorRef.current) { setSuggestionPosition(null); return }
     const rect = editorRef.current.getBoundingClientRect()
-    setSuggestionPosition({ left: rect.left, top: rect.bottom + 5, width: Math.max(rect.width, 220) })
+    const width = Math.min(window.innerWidth - 16, Math.max(rect.width, 360))
+    const below = window.innerHeight - rect.bottom - 13
+    const above = rect.top - 13
+    const flip = below < 320 && above > below
+    setSuggestionPosition({ width, left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+      maxHeight: Math.min(320, flip ? above : below),
+      ...(flip ? { bottom: window.innerHeight - rect.top + 5 } : { top: rect.bottom + 5 }) })
   }, [editor?.text, editor?.cell.rowId, suggestionValues.length])
+  useLayoutEffect(() => {
+    if (activeSuggestion >= 0) document.querySelector('#cell-suggestion-list .is-active')?.scrollIntoView({ block: 'nearest' })
+  }, [activeSuggestion])
   useEffect(() => {
     const unregister = useWorkspaceStore.getState().registerNavigationGuard(() => commitRef.current())
     return unregister
@@ -626,7 +688,8 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     else if (right > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = right - scroller.clientWidth
   }, [rowIndexById, columns, virtualizer, gutterWidth])
 
-  const select = useCallback((cell, extend = false) => {
+  const select = useCallback((cell, extend = false, multi = null) => {
+    setExtraCells(multi)
     if (extend) {
       setExtent(cell)
       setActive(cell)
@@ -884,16 +947,21 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     }
   }, [findOpen, findText, findMatches])
 
+  const selectFindMatch = useCallback((index) => {
+    const match = findMatches[index]
+    if (!match) return
+    setCurrentFindIndex(index)
+    setFindMessage('')
+    select({ rowId: match.rowId, columnKey: match.columnKey })
+  }, [findMatches, select])
+
   const goToFindMatch = useCallback((direction) => {
     if (!findMatches.length) { setFindMessage(findText.trim() ? 'No matches found.' : 'Enter text to find.'); return }
     const nextIndex = currentFindIndex < 0
       ? (direction > 0 ? 0 : findMatches.length - 1)
       : (currentFindIndex + direction + findMatches.length) % findMatches.length
-    const match = findMatches[nextIndex]
-    setCurrentFindIndex(nextIndex)
-    setFindMessage('')
-    select({ rowId: match.rowId, columnKey: match.columnKey })
-  }, [findMatches, findText, currentFindIndex, select])
+    selectFindMatch(nextIndex)
+  }, [findMatches, findText, currentFindIndex, selectFindMatch])
 
   const replaceCurrentMatch = useCallback(() => {
     if (!findMatches.length) { setFindMessage(findText.trim() ? 'No matches found.' : 'Enter text to find.'); return }
@@ -994,6 +1062,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   const openImagePreview = useCallback((attachment) => setImagePreview(attachment), [])
 
   const onGridCopy = useCallback((event) => {
+    if (isGridEditorTarget(event.target)) return
     if (selectedRowIds.length) {
       const selectedRows = rowModel.filter((row) => selectedRowIdSet.has(row.id))
       const copiedRows = selectedRows.map((tableRow) => tableRow.original)
@@ -1017,6 +1086,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   }, [selectedRowIds.length, selectedRowIdSet, rowModel, columns, getCellClipboardMatrix])
 
   const onGridCut = useCallback((event) => {
+    if (isGridEditorTarget(event.target)) return
     if (selectedRowIds.length) {
       const selectedRows = rowModel.filter((row) => selectedRowIdSet.has(row.id)).map((tableRow) => tableRow.original)
       if (!selectedRows.length) return
@@ -1047,7 +1117,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
 
   const onGridPaste = useCallback((event) => {
     const target=event.target
-    if(target instanceof HTMLElement&&target.closest('input,textarea,select,[contenteditable="true"],[role="dialog"]'))return
+    if(isGridEditorTarget(target) || target?.closest?.('[role="dialog"]'))return
     const clipboard = classifyClipboardPaste(event.clipboardData)
     if(clipboard.type==='image'){
       event.preventDefault()
@@ -1200,6 +1270,9 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   }, [activeRowIndex, activeColumnIndex, rowModel, columns, select])
 
   const onGridKeyDown = (event) => {
+    // The inline editor and grid share this handler; handle editor events once.
+    if (event.target === editorRef.current) event.stopPropagation()
+    if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return
     const modifier = event.ctrlKey || event.metaKey
     if (modifier && event.key.toLowerCase() === 's') {
       event.preventDefault(); event.stopPropagation()
@@ -1213,7 +1286,21 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
       event.preventDefault()
       event.stopPropagation()
       if (editor && !commit()) return
-      if (addRowShortcut) insertAboveActiveRow()
+      if (addRowShortcut && selectedRowIds.length && categorySelection.length) {
+        if (event.repeat) return
+        try {
+          const result = mutateSheet(sheet.id, draft => {
+            const ids = insertBoqRows(draft, sheet.id, categorySelection)
+            if (Object.values(filters).some(activeFilter)) {
+              const matching = new Set(projectVisibleRowIds(draft.rows, draft.filters, null))
+              if (ids.some(id => !matching.has(id))) throw new Error('Clear filters that hide blank rows before inserting. No rows were added.')
+            }
+          })
+          if (result === false) return
+          notify(`Added ${categorySelection.length} blank row(s).${sheet.data.sort ? ' Sorting was cleared.' : ''}`)
+        } catch (reason) { notify(reason.message, 'error') }
+      } else if (addRowShortcut && selectedRowIds.length > 1) notify('Select rows assigned to BOQ items.', 'warning')
+      else if (addRowShortcut) insertAboveActiveRow()
       else deleteActiveRow()
       return
     }
@@ -1234,20 +1321,23 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
         setActiveSuggestion(-1)
         return
       }
-      if (event.key === 'Escape') {
+      const action = cellEditorAction(event, ['resource', 'remark'].includes(editorColumnKey))
+      if (action === 'cancel') {
         event.preventDefault(); setEditor(null); setError('')
         window.requestAnimationFrame(() => gridRef.current?.focus())
-      } else if (!event.ctrlKey && !event.metaKey && !event.altKey && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
-        event.preventDefault()
-        const deltas = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }
-        const [rowDelta, columnDelta] = deltas[event.key]
-        commit(rowDelta, false, columnDelta, true)
-      } else if (event.key === 'Enter' || event.key === 'Tab') {
-        event.preventDefault(); commit(event.shiftKey ? -1 : 1, event.key === 'Tab')
+      } else if (action === 'commit' || action === 'tab') {
+        event.preventDefault(); commit(event.shiftKey ? -1 : 1, action === 'tab')
       }
       return
     }
     if (event.target !== gridRef.current) return
+    if (event.key === 'Escape') {
+      setSelectedRowIds([])
+      setActiveSelectedRowId(null)
+      setRowSelectionAnchorId(null)
+      if (active) select(active, false, new Map())
+      return
+    }
     if (event.key === 'Delete' || event.key === 'Backspace') {
       event.preventDefault()
       const cleared = clearSelectedCells()
@@ -1265,7 +1355,14 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
         return
       }
       const copied = rowClipboardRef.current
-      const newRows = copied.rows.map((row) => ({ ...row, id: createId() }))
+      const newRows = copied.rows.map((row) => {
+        const copy = { ...row, id: createId(), override: null }
+        if (copy.expressions) {
+          copy.expressions = Object.fromEntries(Object.entries(copy.expressions).filter(([key]) => key !== 'override'))
+          if (!Object.keys(copy.expressions).length) delete copy.expressions
+        }
+        return copy
+      })
       const activeIndex = active ? sheet.data.rows.findIndex((row) => row.id === active.rowId) : -1
       const insertionIndex = activeIndex < 0 ? sheet.data.rows.length : activeIndex
       try {
@@ -1449,6 +1546,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
       return
     }
     const nextCell = { rowId: focusAfterInsertId, columnKey: columns.find((column) => column.editable)?.key }
+    setExtraCells(null)
     setActive(nextCell); setAnchor(nextCell); setExtent(nextCell)
     virtualizer.scrollToIndex(rowIndex, { align: 'auto' })
     window.requestAnimationFrame(() => gridRef.current?.focus())
@@ -1492,7 +1590,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
   const activeRow = active ? rowsById.get(active.rowId) : null
   const formulaValue = editor && editor.cell.rowId === active?.rowId && editor.cell.columnKey === active?.columnKey
     ? editor.text
-    : activeRow && ['cqbi', 'cr', 'rate', 'override', 'boqQty'].includes(active.columnKey)
+    : activeRow && ['cqbi', 'cr', 'rate', 'boqQty'].includes(active.columnKey)
       ? activeRow.expressions?.[active.columnKey] ?? formatNumber(activeRow[active.columnKey], {
         decimals: active.columnKey === 'boqQty' ? preferences?.quantityDecimals : INPUT_NUMBER_DISPLAY_DECIMALS,
         useGrouping: preferences?.useGrouping,
@@ -1509,36 +1607,38 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
     },
     onBlur: () => { if (editor) commit() },
     onKeyDown: (event) => {
-      if (['resource', 'remark'].includes(active?.columnKey) && event.key === 'Enter' && event.altKey) { event.stopPropagation(); return }
-      if (!event.ctrlKey && !event.metaKey && !event.altKey && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
-        event.preventDefault()
-        const deltas = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }
-        const [rowDelta, columnDelta] = deltas[event.key]
-        commit(rowDelta, false, columnDelta, true)
-      } else if (event.key === 'Enter') { event.preventDefault(); commit(event.shiftKey ? -1 : 1) }
-      if (event.key === 'Escape') { setEditor(null); setError('') }
+      event.stopPropagation()
+      const action = cellEditorAction(event, ['resource', 'remark'].includes(active?.columnKey))
+      if (action === 'commit' || action === 'tab') { event.preventDefault(); commit(event.shiftKey ? -1 : 1, action === 'tab') }
+      if (action === 'cancel') {
+        event.preventDefault(); setEditor(null); setError('')
+        window.requestAnimationFrame(() => gridRef.current?.focus())
+      }
     },
   }
 
-  return <div className="grid-shell">
+  return <SmartWritingProvider project={vocabulary}><div className="grid-shell">
     <input ref={imageFileInputRef} className="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" onChange={onImageFileChange} aria-label="Choose image to attach to BQ item" />
     <div className="formula-bar">
-      <label>Name box<input aria-label="Active cell address" readOnly value={active ? `${columns[activeColumnIndex]?.letter ?? ''}${activeRowIndex + 1}` : ''} /></label>
+      <label className="name-box"><span className="visually-hidden">Name box</span><input aria-label="Active cell address" readOnly value={active ? `${columns[activeColumnIndex]?.letter ?? ''}${activeRowIndex + 1}` : ''} /></label>
+      <span className="formula-fx" aria-hidden="true">fx</span>
       {['resource', 'remark'].includes(active?.columnKey)
-        ? <textarea className="formula-resource-editor" title="Alt+Enter inserts a line break · Enter commits" rows={Math.min(4, Math.max(1, formulaValue.split('\n').length))} {...formulaEditorProps} />
+        ? <SmartTextarea suggestionLimit={active.columnKey === 'resource' ? RESOURCE_LIMIT : REMARK_LIMIT} className="formula-resource-editor" title="Alt+Enter inserts a line break · Enter commits" rows={Math.min(4, Math.max(1, formulaValue.split('\n').length))} {...formulaEditorProps} />
         : <input {...formulaEditorProps} />}
       {error && <span role="alert">{error}</span>}
+      {!projectReadOnly && categorySelection.length >= 2 && onRequestReportRemark && <button type="button" className="boq-category-bulk-action" title="Append to each selected BOQ item's Reports Remark" onClick={() => onRequestReportRemark({ sheetId: sheet.id, keys: categorySelection })}>Add Bulk Remark</button>}
       {showHistoryControls && <><button type="button" aria-label="Undo" onClick={() => undoSheet(sheet.id)}>Undo</button><button type="button" aria-label="Redo" onClick={() => redoSheet(sheet.id)}>Redo</button></>}
       <span className="grid-filter-summary" aria-live="polite">{activeFilterCount ? `${activeFilterCount} filter${activeFilterCount === 1 ? '' : 's'} active · ${rowModel.length} of ${sheet.data.rows.length} rows` : ''}</span>
+      {!projectReadOnly && categorySelection.length >= 2 && <button type="button" className="boq-category-bulk-action" onClick={(event) => openCategoryPicker(categorySelection, event.currentTarget)}>{categorySelection.length} BOQ items selected · Assign / Change Category</button>}
     </div>
     <div className="grid-header" ref={headerRef} style={{ gridTemplateColumns: `${gutterWidth}px ${columns.map((column) => `${column.size}px`).join(' ')}` }}>
-      <div className="grid-header-gutter">#</div>
+      <div className="grid-header-gutter" />
       {table.getHeaderGroups().flatMap((group) => group.headers.map((header) => {
         const column = header.column.columnDef.meta
         const filter = filters[column.key] ?? DEFAULT_FILTER
         const isFiltered = activeFilter(filter)
         const sortDirection = sheet.data.sort?.col === column.index ? sheet.data.sort.direction : null
-        return <div className={`column-header${isFiltered ? ' has-filter' : ''}${sortDirection ? ' has-sort' : ''}`} key={header.id}>
+        return <div className={`column-header${columns[activeColumnIndex]?.key === column.key ? ' is-active-column' : ''}${isFiltered ? ' has-filter' : ''}${sortDirection ? ' has-sort' : ''}`} key={header.id}>
           <span className="column-heading-text" title={column.label}><small>{column.letter}</small><b>{column.label}</b></span>
           <button
             type="button"
@@ -1590,13 +1690,14 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
       if (headerRef.current) headerRef.current.style.transform = `translateX(${-event.currentTarget.scrollLeft}px)`
       scheduleGridPositionWrite()
     }}>
-     <div className={`grid-spacer${dragSelecting ? ' is-drag-selecting' : ''}${fillDrag ? ' is-fill-dragging' : ''}`} ref={gridRef} role="grid" tabIndex={0} aria-label="Cost worksheet" aria-rowcount={rowModel.length} aria-colcount={columns.length} style={{ width: `${gutterWidth + columns.reduce((sum, column) => sum + column.size, 0)}px`, height: `${virtualizer.getTotalSize()}px` }} onKeyDown={onGridKeyDown} onCopy={onGridCopy} onCut={onGridCut} onPaste={onGridPaste} onFocus={() => setStatus(active ? `${columns[activeColumnIndex]?.label}, row ${activeRowIndex + 1}` : 'Worksheet grid')}>
+      <div className={`grid-spacer${dragSelecting ? ' is-drag-selecting' : ''}${fillDrag ? ' is-fill-dragging' : ''}`} ref={gridRef} role="grid" tabIndex={0} aria-label="Cost worksheet" aria-rowcount={rowModel.length} aria-colcount={columns.length} style={{ width: `${gutterWidth + columns.reduce((sum, column) => sum + column.size, 0)}px`, height: `${virtualizer.getTotalSize()}px` }} onKeyDown={onGridKeyDown} onCopy={onGridCopy} onCut={onGridCut} onPaste={onGridPaste} onFocus={() => setStatus(active ? `${columns[activeColumnIndex]?.label}, row ${activeRowIndex + 1}` : 'Worksheet grid')}>
          {virtualizer.getVirtualItems().map((virtualRow) => {
             const row = rowModel[virtualRow.index]
             // The row model can shrink during PP replacement before the virtualizer
             // has discarded its previous range. Ignore any now-stale indexes.
             if (!row) return null
             const code = normalizeBoqCode(row.original.boqCode)
+            const boqHeader = boqHeaders?.get(row.id)
            const group = visibleBoqGroups.get(row.id)
           const isFillCornerRow = selectionBounds?.bottom === virtualRow.index
           return <div
@@ -1606,15 +1707,32 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
             aria-rowindex={virtualRow.index + 1}
              className={`grid-row${group ? ` has-boq-group boq-group-tone-${group.tone}${group.startsGroup ? ' boq-group-start' : ''}` : ''}${selectedRowIdSet.has(row.id) ? ' is-row-selected' : ''}${activeSelectedRowId === row.id ? ' is-active-row' : ''}`}
                key={row.id}
-                style={{ transform: `translateY(${virtualRow.start}px)`, gridTemplateColumns: `${gutterWidth}px ${columns.map((column) => `${column.size}px`).join(' ')}` }}
+                  style={{ transform: `translateY(${virtualRow.start}px)`, gridTemplateColumns: `${gutterWidth}px ${columns.map((column) => `${column.size}px`).join(' ')}` }}
                  onContextMenu={(event) => {
                  if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"]')) return
                  event.preventDefault()
                   setAssemblyContextMenu({ x: event.clientX, y: event.clientY, boqCode: code, rowId: row.id, sheetId: sheet.id })
                }}
-           >
-            <span
-              className="row-gutter"
+            >
+             {boqHeader && <div className="boq-item-header" style={{ gridColumn: '1 / -1' }} onPointerDown={(event) => event.stopPropagation()} onContextMenu={(event) => event.stopPropagation()}>
+               <strong className="boq-item-header-code">{boqHeader.code || 'Unassigned'}</strong>
+               {boqHeaderEditor?.rowId === row.id && !projectReadOnly ? <SmartTextarea ref={boqHeaderEditorRef} autoFocus className="boq-item-header-description boq-item-header-editor" aria-label={`Description for BOQ ${boqHeader.code}`} value={boqHeaderEditor.text} rows={1} onChange={(event) => setBoqHeaderEditor((current) => ({ ...current, text: event.target.value }))} onBlur={() => finishBoqHeaderEdit(true)} onPointerDown={(event) => event.stopPropagation()} onPaste={(event) => event.stopPropagation()} onCopy={(event) => event.stopPropagation()} onCut={(event) => event.stopPropagation()} onKeyDown={(event) => {
+                 event.stopPropagation()
+                 if (event.nativeEvent.isComposing) return
+                 if (event.key === 'Escape') { event.preventDefault(); finishBoqHeaderEdit(false) }
+                 else if (event.key === 'Enter' && !event.altKey && !event.shiftKey) { event.preventDefault(); finishBoqHeaderEdit(true) }
+                 else if (event.key === 'Enter' && event.altKey) {
+                   event.preventDefault()
+                   const { selectionStart, selectionEnd, value } = event.currentTarget
+                   setBoqHeaderEditor((current) => ({ ...current, text: `${value.slice(0, selectionStart)}\n${value.slice(selectionEnd)}` }))
+                   requestAnimationFrame(() => boqHeaderEditorRef.current?.setSelectionRange(selectionStart + 1, selectionStart + 1))
+                 }
+               }} /> : <span className="boq-item-header-description" title={boqHeader.description} onDoubleClick={() => { if (!projectReadOnly) { boqHeaderEditPendingRef.current = true; setBoqHeaderEditor({ rowId: row.id, header: boqHeader, text: boqHeader.description }) } }}>{boqHeader.description || '—'}</span>}
+               {!projectReadOnly && boqHeaderEditor?.rowId !== row.id && <button type="button" className="boq-item-header-edit" aria-label={`Edit description for BOQ ${boqHeader.code}`} onKeyDown={(event) => event.stopPropagation()} onClick={() => { boqHeaderEditPendingRef.current = true; setBoqHeaderEditor({ rowId: row.id, header: boqHeader, text: boqHeader.description }) }}>Edit</button>}
+               <span className="boq-item-header-qty"><small>BOQ Qty</small> {formatNumber(boqHeader.quantity, { decimals: preferences?.quantityDecimals, useGrouping: preferences?.useGrouping }) || '—'}{boqHeader.unit ? ` ${boqHeader.unit}` : ''}</span>
+             </div>}
+             <span
+              className={`row-gutter${virtualRow.index === activeRowIndex ? ' is-active-row-gutter' : ''}`}
               role="button"
               tabIndex={0}
               aria-label={`Select row ${virtualRow.index + 1}`}
@@ -1637,9 +1755,9 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
                  }
                }}
              >{virtualRow.index + 1}</span>
-            {row.getAllCells().map((cell, visibleColumnIndex) => {
+             {row.getAllCells().map((cell, visibleColumnIndex) => {
               const column = cell.column.columnDef.meta
-              const isActive = active?.rowId === row.id && active?.columnKey === column.key
+              const isActive = active?.rowId === row.id && active?.columnKey === column.key && (editor || selected(row.id, column.key))
               const isFindMatch = findOpen && findMatches.some((match) => match.rowId === row.id && match.columnKey === column.key)
               const isCurrentFindMatch = isFindMatch && currentFindIndex >= 0 && findMatches[currentFindIndex]?.rowId === row.id && findMatches[currentFindIndex]?.columnKey === column.key
               const isFillHandleCell = !selectedRowIds.length && !editor && isFillCornerRow
@@ -1659,7 +1777,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
                 key={cell.id}
                 data-grid-row-index={virtualRow.index}
                 data-grid-column-index={visibleColumnIndex}
-                   className={`${column.derived ? 'derived-cell ' : ''}${['resource', 'remark'].includes(column.key) ? 'multiline-cell ' : ''}${isActive ? 'active-cell ' : ''}${selected(row.id, column.key) ? 'selected-cell ' : ''}${isFindMatch ? 'find-hit ' : ''}${isCurrentFindMatch ? 'find-hit-current ' : ''}${inFillPreview ? 'fill-preview-cell ' : ''}${column.key === 'boqCode' && group ? 'boq-code-cell' : ''}`}
+                   className={`${['cqbi', 'cr', 'rate', 'cost', 'boqQty', 'totalCost'].includes(column.key) ? 'numeric-cell ' : ''}${column.derived ? 'derived-cell ' : ''}${['resource', 'remark'].includes(column.key) ? 'multiline-cell ' : ''}${isActive ? 'active-cell ' : ''}${selected(row.id, column.key) ? 'selected-cell ' : ''}${isFindMatch ? 'find-hit ' : ''}${isCurrentFindMatch ? 'find-hit-current ' : ''}${inFillPreview ? 'fill-preview-cell ' : ''}${column.key === 'boqCode' && group ? 'boq-code-cell' : ''}`}
                   title={column.key === 'totalCost' ? 'Hover for BQ item cost summary' : column.derived ? 'Calculated value' : undefined}
                   onPointerMove={(event) => {
                    if (column.key !== 'totalCost' || !costSummaryTooltip) return
@@ -1672,6 +1790,7 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
                  onPointerLeave={() => { if (column.key === 'totalCost') setCostSummaryTooltip(null) }}
                  onClick={(event) => {
                    if (event.target === editorRef.current) return
+                   if (!event.shiftKey && event.detail !== 0) return
                    setSelectedRowIds([])
                   setRowSelectionAnchorId(null)
                   setActiveSelectedRowId(null)
@@ -1684,9 +1803,12 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
                   setSelectedRowIds([])
                   setRowSelectionAnchorId(null)
                   setActiveSelectedRowId(null)
-                  dragSelectionRef.current = true
+                  const multi = event.ctrlKey || event.metaKey
+                  const base = multi ? extraCells ?? addCellRange(null, rowModel, columns, selectedRowIds.length ? null : rectangle) : null
+                  const top = virtualRow.index, left = visibleColumnIndex
+                  dragSelectionRef.current = { base, top, left }
                   setDragSelecting(true)
-                  select({ rowId: row.id, columnKey: column.key })
+                  select({ rowId: row.id, columnKey: column.key }, false, multi ? addCellRange(base, rowModel, columns, { top, bottom: top, left, right: left }, true) : null)
                   gridRef.current?.focus()
                 }}
                  onPointerEnter={(event) => {
@@ -1705,9 +1827,12 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
                      }
                    }
                    if (!dragSelectionRef.current || event.buttons !== 1) return
-                  select({ rowId: row.id, columnKey: column.key }, true)
+                  const { base, top, left } = dragSelectionRef.current
+                  const bounds = { top: Math.min(top, virtualRow.index), bottom: Math.max(top, virtualRow.index), left: Math.min(left, visibleColumnIndex), right: Math.max(left, visibleColumnIndex) }
+                  select({ rowId: row.id, columnKey: column.key }, true, base ? addCellRange(base, rowModel, columns, bounds) : null)
                 }}
                  onDoubleClick={(event) => {
+                   if (event.ctrlKey || event.metaKey) return
                    if (event.target === editorRef.current) return
                     gridRef.current?.focus()
                   const cell = { rowId: row.id, columnKey: column.key }
@@ -1718,10 +1843,10 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
                 {editor?.cell.rowId === row.id && editor?.cell.columnKey === column.key
                   ? <>
                      {['resource', 'remark'].includes(column.key)
-                       ? <textarea ref={editorRef} className="cell-editor multiline-cell-editor" title="Alt+Enter inserts a line break · Enter commits" rows={Math.max(1, editor.text.split('\n').length)} aria-label={`Edit ${column.label}, row ${virtualRow.index + 1}`} aria-invalid={Boolean(error)} aria-describedby={error ? 'grid-edit-error' : undefined} value={editor.text} onChange={(event) => { setEditor({ ...editor, text: event.target.value }); setError(''); setActiveSuggestion(-1) }} onBlur={() => commit()} onKeyDown={onGridKeyDown} />
+                        ? <SmartTextarea ref={editorRef} suggestionLimit={column.key === 'resource' ? RESOURCE_LIMIT : REMARK_LIMIT} className="cell-editor multiline-cell-editor" title="Alt+Enter inserts a line break · Enter commits" rows={Math.max(1, editor.text.split('\n').length)} aria-label={`Edit ${column.label}, row ${virtualRow.index + 1}`} aria-invalid={Boolean(error)} aria-describedby={error ? 'grid-edit-error' : undefined} value={editor.text} onChange={(event) => { setEditor({ ...editor, text: event.target.value }); setError(''); setActiveSuggestion(-1) }} onBlur={() => commit()} onKeyDown={onGridKeyDown} />
                        : <input ref={editorRef} className="cell-editor" autoComplete="off" aria-autocomplete={suggestionValues.length ? 'list' : undefined} aria-controls={suggestionValues.length ? 'cell-suggestion-list' : undefined} aria-expanded={Boolean(suggestionValues.length)} aria-label={`Edit ${column.label}, row ${virtualRow.index + 1}`} aria-invalid={Boolean(error)} aria-describedby={error ? 'grid-edit-error' : undefined} value={editor.text} onChange={(event) => { setEditor({ ...editor, text: event.target.value }); setError(''); setActiveSuggestion(-1) }} onBlur={() => commit()} onKeyDown={onGridKeyDown} />}
                   </>
-                    : <>{valueFor(row.original, column.key,preferences)}{column.key === 'usedCost' && row.original.override !== null && <small> overridden</small>}</>}
+                    : <>{valueFor(row.original, column.key,preferences)}</>}
                  {isFillHandleCell && <span className="fill-handle" aria-hidden="true" title="Drag to fill cells" onPointerDown={beginFillDrag} />}
                </span>
              })}
@@ -1760,10 +1885,12 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
       <span><small>Total Cost</small><b>{formatNumber(costSummaryTooltip.totalCost, { decimals: preferences?.costDecimals, useGrouping: preferences?.useGrouping }) || '—'}{preferences?.currencyLabel ? ` ${preferences.currencyLabel}` : ''}</b></span>
       <span><small>Unit Cost / CQBI</small><b>{formatNumber(costSummaryTooltip.unitCostPerCqbi, { decimals: preferences?.costDecimals, useGrouping: preferences?.useGrouping }) || '—'}{preferences?.currencyLabel ? ` ${preferences.currencyLabel}` : ''}</b></span>
      </div>, document.body)}
-      {assemblyContextMenu && createPortal(<div className="assembly-context-menu" role="menu" style={{ left: Math.max(8, Math.min(assemblyContextMenu.x, window.innerWidth - 270)), top: Math.max(8, Math.min(assemblyContextMenu.y, window.innerHeight - 105)) }}>
+      {assemblyContextMenu && createPortal(<div className="assembly-context-menu" role="menu" style={{ left: Math.max(8, Math.min(assemblyContextMenu.x, window.innerWidth - 270)), top: Math.max(8, Math.min(assemblyContextMenu.y, window.innerHeight - 145)) }}>
         <button ref={assemblyContextMenuButtonRef} type="button" role="menuitem" disabled={!assemblyContextMenu.boqCode || !onRequestSaveAssembly} onClick={() => { const request = { sheetId: assemblyContextMenu.sheetId, boqCode: assemblyContextMenu.boqCode }; setAssemblyContextMenu(null); onRequestSaveAssembly?.(request) }}>Save BOQ item as assembly</button>
-        <button type="button" role="menuitem" disabled={!assemblyContextMenu.rowId || !onRequestReportRemark} onClick={() => { const request = { sheetId: assemblyContextMenu.sheetId, rowId: assemblyContextMenu.rowId }; setAssemblyContextMenu(null); onRequestReportRemark?.(request) }}>Add / Edit Reports Remark</button>
+       <button type="button" role="menuitem" disabled={!assemblyContextMenu.rowId || !onRequestReportRemark} onClick={() => { const request = { sheetId: assemblyContextMenu.sheetId, rowId: assemblyContextMenu.rowId }; setAssemblyContextMenu(null); onRequestReportRemark?.(request) }}>Add / Edit Reports Remark</button>
+          <button type="button" role="menuitem" disabled={projectReadOnly || !categoryKeysForRow(assemblyContextMenu.rowId).length} onClick={() => { const anchor = gridRef.current?.querySelector(`[data-index="${rowIndexById.get(assemblyContextMenu.rowId)}"] .row-gutter`); openCategoryPicker(categoryKeysForRow(assemblyContextMenu.rowId), anchor); setAssemblyContextMenu(null) }}>Assign / Change Category</button>
       </div>, document.body)}
+       {categoryTargets?.keys.length > 0 && <BoqCategoryPicker projectId={projectId} itemKeys={categoryTargets.keys} anchor={categoryTargets.anchor} onClose={() => setCategoryTargets(null)} />}
      {suggestionPosition && suggestionValues.length > 0 && createPortal(<div className="cell-suggestion-popup" style={suggestionPosition}>
       <div className="cell-suggestion-heading">{editorColumnKey === 'unit' ? 'Suggested units' : 'Suggestions'} <span>{suggestionValues.length}</span></div>
       <div id="cell-suggestion-list" role="listbox" aria-label={editorColumnKey === 'unit' ? 'Common unit suggestions' : 'Previous cell values'}>
@@ -1771,12 +1898,12 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
           <span className="cell-suggestion-mark">↳</span><span>{value}</span><kbd>{index + 1}</kbd>
         </button>)}
       </div>
-      <div className="cell-suggestion-hint"><kbd>↑</kbd><kbd>↓</kbd> Navigate <span>·</span> <kbd>Enter</kbd> Use suggestion</div>
+       <div className="cell-suggestion-hint"><kbd>Ctrl</kbd> + <kbd>↑</kbd><kbd>↓</kbd> Navigate <span>·</span> <kbd>Enter</kbd> Use suggestion</div>
     </div>, document.body)}
      {findOpen && <FindReplaceDialog
        onClose={closeFind} findInputRef={findInputRef} replaceInputRef={replaceInputRef}
        findText={findText} onFindTextChange={(event) => { setFindText(event.target.value); setCurrentFindIndex(-1); setFindMessage('') }}
-       currentFindIndex={currentFindIndex} findMatches={findMatches} goToFindMatch={goToFindMatch}
+        currentFindIndex={currentFindIndex} findMatches={findMatches} goToFindMatch={goToFindMatch} onSelectMatch={selectFindMatch}
        showReplace={showReplace} replaceWith={replaceWith} onReplaceWithChange={(event) => setReplaceWith(event.target.value)}
        replaceCurrentMatch={replaceCurrentMatch} replaceAllMatches={replaceAllMatches} findMatchCount={findMatchCount}
        findSelectionOnly={findSelectionOnly} findMatchCase={findMatchCase} onMatchCaseChange={(event) => { setFindMatchCase(event.target.checked); setCurrentFindIndex(-1) }}
@@ -1785,5 +1912,5 @@ export function CostGrid({ sheet, visibleIds: capturedVisibleIds, onFilterProjec
        onToggleReplace={() => setShowReplace((visible) => !visible)} findMessage={findMessage}
      />}
     <div id="grid-edit-error" className="grid-status" aria-live="polite">{error || status || (rowModel.length ? `${rowModel.length.toLocaleString()} rows` : '')}</div>
-  </div>
+  </div></SmartWritingProvider>
 }

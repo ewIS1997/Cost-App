@@ -3,10 +3,12 @@ import { getRowDerivedValues } from './calculations.js'
 import { parseNumeric, normalizeBoqCode } from './normalization.js'
 
 export function getProjectionValue(row, key) {
+  if (key === 'category') return row.category ?? 'Uncategorized'
   if (['resourceTotalCost', 'costPercentage'].includes(key)) return row[key] ?? null
   if (key === 'boqCode') return normalizeBoqCode(row.boqCode)
   if (key === 'boqQty') return row.boqQty
-  if (['cost','usedCost','totalCost'].includes(key)) return getRowDerivedValues(row)[key]
+  if (['cost','totalCost'].includes(key)) return getRowDerivedValues(row)[key]
+  if (key === 'usedCost') return null
   return row[key]
 }
 export const isNumericFilterColumn = (key) => ['cqbi','cr','rate','override','cost','usedCost','boqQty','totalCost','resourceTotalCost','costPercentage'].includes(key)
@@ -73,7 +75,7 @@ export function getInsertionValuesFromRow(row, filters = {}) {
     boqCode:['boqCode','boqQty'], resource:['resource'], cqbi:['cqbi'], unit:['unit'], cr:['cr'], rate:['rate'],
     cost:['cqbi','cr','rate'], override:['override'], usedCost:['override','cqbi','cr','rate'],
     boqQty:['boqQty'],
-    totalCost:['cqbi','cr','rate','override','boqQty'], remark:['remark'],
+    totalCost:['cqbi','cr','rate','boqQty'], remark:['remark'],
   }
   for (const [key,filter] of Object.entries(filters)) {
     if (!filter || (!filter.search && !filter.condition && filter.selected===null)) continue

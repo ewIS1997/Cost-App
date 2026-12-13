@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Check, X } from 'lucide-react'
 import { Modal } from '../../components/Modal.jsx'
 import { REMARK_LIMIT } from '../../domain/constants.js'
@@ -6,92 +6,26 @@ import { normalizeReportRemark } from '../../domain/reportRemarks.js'
 import { filterLearnedWords } from '../../domain/remarkWords.js'
 import { clearLearnedRemarkPhrases, clearLearnedRemarkWords, deleteLearnedRemarkPhrase, deleteLearnedRemarkWord } from '../../database/repositories.js'
 import { useWorkspaceStore } from '../../stores/workspaceStore.js'
-import { RemarkWordGhost } from './RemarkWordGhost.jsx'
-import { usePhraseDropdown } from './usePhraseDropdown.js'
+import { SmartTextarea } from '../smart-writing/SmartTextarea.jsx'
 import { SmartWritingProvider } from '../smart-writing/SmartWritingProvider.jsx'
 import { useSmartWriting } from '../smart-writing/useSmartWriting.js'
-import { acceptSmartWord, getSmartWritingState, insertSmartPhrase } from '../smart-writing/smartWritingCore.js'
 
-const normalizePhrase = (value) => String(value ?? '').trim().replace(/\s+/g, ' ').toLocaleLowerCase()
+export function RemarkEditor(props) { return <SmartWritingProvider project={props.seedPhrases}><RemarkEditorView {...props} /></SmartWritingProvider> }
 
-export function RemarkEditor(props) { return <SmartWritingProvider><RemarkEditorView {...props} /></SmartWritingProvider> }
-
-function RemarkEditorView({ initialValue = '', label = 'Reports Remark', onSave, onCancel, onDraftChange, seedPhrases = [], error: externalError = '', dialog = false, title = 'Edit Reports Remark' }) {
+function RemarkEditorView({ initialValue = '', label = 'Reports Remark', onSave, onCancel, onDraftChange, error: externalError = '', dialog = false, title = 'Edit Reports Remark' }) {
   const [draft, setDraft] = useState(initialValue)
-  const { phrases: learned, words: learnedWords, refresh, error: historyError, index: wordIndex, candidates: wordCandidates } = useSmartWriting()
-  const [caret, setCaret] = useState({ start: 0, end: 0 })
+  const { phrases: learned, words: learnedWords, refresh, error: historyError } = useSmartWriting()
   const [manage, setManage] = useState(false)
   const [wordQuery, setWordQuery] = useState('')
   const [wordLimit, setWordLimit] = useState(40)
   const [error, setError] = useState(externalError)
-  const [composing, setComposing] = useState(false)
-  const [suppressedGhostKey, setSuppressedGhostKey] = useState('')
   const textareaRef = useRef(null)
-  const textareaWrapRef = useRef(null)
-  const ghostLayerRef = useRef(null)
   const initialFocusDone = useRef(false)
   const savingRef = useRef(false)
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, '')
-  const menuId = `remark-phrase-list-${reactId}`
   const displayedError = error || historyError || externalError
 
   const wordMatches = useMemo(() => filterLearnedWords(learnedWords, wordQuery, wordLimit), [learnedWords, wordQuery, wordLimit])
-  const rawGhost = composing ? null : getSmartWritingState({ text: draft, selectionStart: caret.start, selectionEnd: caret.end, wordIndex, wordCandidates }).ghost
-  const rawGhostKey = rawGhost ? `${rawGhost.start}:${normalizePhrase(draft.slice(rawGhost.start, rawGhost.end))}` : ''
-  const ghost = rawGhost && rawGhostKey !== suppressedGhostKey ? rawGhost : null
-  const ghostRef = useRef(ghost)
-  useLayoutEffect(() => { ghostRef.current = ghost }, [ghost])
-
-  const getPhraseState = () => {
-    const textarea = textareaRef.current
-    if (!textarea) return { query: '', phrases: [] }
-    const state = getSmartWritingState({ text: textarea.value, selectionStart: textarea.selectionStart, selectionEnd: textarea.selectionEnd, wordIndex, wordCandidates, learnedPhrases: [...learned, ...seedPhrases.map((text) => ({ text, frequency: 0, lastUsedAt: '1970-01-01T00:00:00.000Z' }))] })
-    return { query: state.phraseRange.query, phrases: state.phrases }
-  }
-
-  const acceptGhost = (selectedGhost) => {
-    const textarea = textareaRef.current
-    if (!textarea || composing) return
-    const insertion = acceptSmartWord(draft, textarea.selectionStart, selectedGhost)
-    if (!insertion) return
-    setDraft(insertion.value)
-    onDraftChange?.(insertion.value)
-    setCaret({ start: insertion.selectionStart, end: insertion.selectionEnd })
-    setSuppressedGhostKey('')
-    requestAnimationFrame(() => {
-      textarea.focus()
-      textarea.setSelectionRange(insertion.selectionStart, insertion.selectionEnd)
-    })
-  }
-
-  const acceptPhrase = (phrase) => {
-    const textarea = textareaRef.current
-    if (!textarea) return
-    const inserted = insertSmartPhrase(textarea.value, textarea.selectionStart, textarea.selectionEnd, phrase)
-    setDraft(inserted.value)
-    onDraftChange?.(inserted.value)
-    setCaret({ start: inserted.selectionStart, end: inserted.selectionEnd })
-    setSuppressedGhostKey('')
-    requestAnimationFrame(() => {
-      textarea.focus()
-      textarea.setSelectionRange(inserted.selectionStart, inserted.selectionEnd)
-    })
-  }
-
-  const dismissGhost = (selectedGhost) => {
-    setSuppressedGhostKey(`${selectedGhost.start}:${normalizePhrase(draft.slice(selectedGhost.start, selectedGhost.end))}`)
-  }
-  const phraseMenuActive = usePhraseDropdown({
-    textareaRef,
-    menuContainerRef: textareaWrapRef,
-    menuId,
-    getPhraseState,
-    getGhost: () => ghostRef.current,
-    acceptGhost,
-    acceptPhrase,
-    dismissGhost,
-    save,
-  })
 
   useEffect(() => {
     if (!dialog) return undefined
@@ -102,17 +36,7 @@ function RemarkEditorView({ initialValue = '', label = 'Reports Remark', onSave,
     if (!textarea) return
     textarea.style.height = 'auto'
     textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 96), 280)}px`
-    if (ghostLayerRef.current) {
-      ghostLayerRef.current.scrollTop = textarea.scrollTop
-      ghostLayerRef.current.scrollLeft = textarea.scrollLeft
-    }
-  }, [draft, ghost])
-
-  const refreshCaret = (event, dismiss = false) => {
-    const element = event.currentTarget
-    setCaret({ start: element.selectionStart, end: element.selectionEnd })
-    if (dismiss && suppressedGhostKey) setSuppressedGhostKey('')
-  }
+  }, [draft])
 
   async function save() {
     if (savingRef.current) return
@@ -140,39 +64,25 @@ function RemarkEditorView({ initialValue = '', label = 'Reports Remark', onSave,
     onCancel(false)
   }
   const onKeyDown = (event) => {
-    // Tribute handles phrase-menu arrows, Enter, Tab, and Escape on the textarea.
-    // When no phrase menu is active, Enter remains the browser's normal newline.
-    if (event.key === 'Escape' && !phraseMenuActive && !ghostRef.current) { event.preventDefault(); event.stopPropagation(); cancel() }
-  }
-  const syncGhostScroll = (event) => {
-    const mirror = ghostLayerRef.current
-    if (!mirror) return
-    mirror.scrollTop = event.currentTarget.scrollTop
-    mirror.scrollLeft = event.currentTarget.scrollLeft
+    if (!dialog && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel() }
   }
 
   const content = <div className="remark-editor" aria-label={label}>
     <label className="remark-editor-label" htmlFor={`reports-remark-draft-${reactId}`}>{label}</label>
-    <div className="remark-textarea-wrap" ref={textareaWrapRef}>
-      <RemarkWordGhost value={draft} caret={caret.start} ghost={ghost} layerRef={ghostLayerRef} />
-      <textarea
+    <div className="remark-textarea-wrap">
+      <SmartTextarea onSave={save}
         id={`reports-remark-draft-${reactId}`}
         ref={textareaRef}
         autoFocus
         value={draft}
-        maxLength={REMARK_LIMIT + 1}
-        className={ghost ? 'has-word-ghost' : ''}
+        maxLength={REMARK_LIMIT}
         aria-label={label}
-        aria-autocomplete={phraseMenuActive ? 'list' : 'none'}
-        aria-controls={phraseMenuActive ? menuId : undefined}
-        aria-expanded={phraseMenuActive}
         aria-invalid={Boolean(displayedError)}
         aria-describedby={displayedError ? `remark-editor-error-${reactId}` : undefined}
         onFocus={(event) => {
           if (!initialFocusDone.current) {
             initialFocusDone.current = true
             event.currentTarget.setSelectionRange(event.currentTarget.value.length, event.currentTarget.value.length)
-            refreshCaret(event)
           }
         }}
         onChange={(event) => {
@@ -180,15 +90,7 @@ function RemarkEditorView({ initialValue = '', label = 'Reports Remark', onSave,
           setDraft(next)
           onDraftChange?.(next)
           setError('')
-          refreshCaret(event)
-          if (rawGhostKey && normalizePhrase(next) !== normalizePhrase(draft)) setSuppressedGhostKey('')
         }}
-        onClick={(event) => refreshCaret(event, true)}
-        onKeyUp={(event) => refreshCaret(event, ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))}
-        onSelect={(event) => refreshCaret(event, true)}
-        onScroll={syncGhostScroll}
-        onCompositionStart={() => setComposing(true)}
-        onCompositionEnd={(event) => { setComposing(false); refreshCaret(event, true) }}
         onKeyDown={onKeyDown}
       />
     </div>

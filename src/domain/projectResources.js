@@ -1,10 +1,11 @@
 import { getTotalCost } from './calculations.js'
+import { hasNamedResource } from './resourceEligibility.js'
 
 const clean = (value) => String(value ?? '').trim()
 
 export function getProjectResourceKey(resource, unit) {
+  if (!hasNamedResource({ resource })) return null
   const name = clean(resource).toLocaleLowerCase()
-  if (!name) return null
   return JSON.stringify([name, clean(unit).toLocaleLowerCase()])
 }
 

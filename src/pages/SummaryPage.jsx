@@ -34,18 +34,17 @@ export function SummaryPage() {
     </section>
 
     <section className="summary-attention" aria-labelledby="summary-attention-title">
-      <div><h2 id="summary-attention-title">Needs attention</h2><p>Review missing inputs and confirm manually overridden costs.</p></div>
+      <div><h2 id="summary-attention-title">Needs attention</h2><p>Review missing inputs.</p></div>
       <div className="summary-attention-counts">
         <span><strong>{summary.missingCostCount.toLocaleString()}</strong> missing cost</span>
         <span><strong>{summary.missingQuantityCount.toLocaleString()}</strong> missing quantity</span>
-        <span><strong>{summary.overriddenCount.toLocaleString()}</strong> overridden</span>
       </div>
     </section>
 
     {summary.rowCount === 0 ? <div className="summary-empty"><h2>No estimate lines yet</h2><p>Add resource lines in Cost Load or import a BOQ workbook to see project totals here.</p><Link className="primary-button" to={projectRoutePath(project)}>Go to Cost Load</Link></div> : <section className="summary-sheets" aria-label="Estimate breakdown by sheet">
       {[...summary.sheets, ...(summary.unassigned?.rowCount ? [summary.unassigned] : [])].map((sheet) => <article className="summary-sheet" key={sheet.id}>
         <header className="summary-sheet-heading">
-          <div><h2>{sheet.name}</h2><p>{sheet.rowCount.toLocaleString()} resource {sheet.rowCount === 1 ? 'line' : 'lines'} · {sheet.incompleteCount.toLocaleString()} incomplete · {sheet.overriddenCount.toLocaleString()} overridden</p></div>
+          <div><h2>{sheet.name}</h2><p>{sheet.rowCount.toLocaleString()} resource {sheet.rowCount === 1 ? 'line' : 'lines'} · {sheet.incompleteCount.toLocaleString()} incomplete</p></div>
           <div className="summary-sheet-total"><small>{sheet.id === 'unassigned' ? 'Unassigned total' : 'Sheet total'}</small><strong>{money(sheet.total)}</strong>{sheet.id !== 'unassigned' && <button type="button" onClick={async () => {
             try { await useWorkspaceStore.getState().activateSheet(sheet.id); navigate(projectRoutePath(project)) }
             catch (error) { notify(error.message, 'error') }

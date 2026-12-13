@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { createPortal } from 'react-dom'
-import { Filter, X } from 'lucide-react'
+import { Filter } from 'lucide-react'
 import { BOQ_COLUMN_FIELDS, readBoqCodeCell } from './boqWorkbookParse.js'
 import { createColumnWidthIndex, getVisibleColumnWindow, getVisibleMergeCells, normalizePreviewColumnWidth, normalizePreviewRowHeight, PREVIEW_GEOMETRY, projectVisibleMergeCells, scalePreviewGeometry, sumColumnWidths } from './boqPreviewLayout.js'
 import { previewCellText, previewColumnLetter } from './xlsxPreviewReader.js'
+import { ColumnValueFilter } from './ColumnValueFilter.jsx'
 
 function mappedPreviewText(cell, isBoqCode) {
   if (!isBoqCode) return previewCellText(cell)
@@ -61,7 +61,7 @@ export function BoqWorksheetGrid({ worksheet, mapping = {}, onMappingChange, hea
   const closeFilterMenu = useCallback(() => {
     setFilterMenu(null)
     onCloseColumnFilter?.()
-    filterTriggerRef.current?.focus()
+    if (filterTriggerRef.current?.isConnected) filterTriggerRef.current.focus({ preventScroll: true })
   }, [onCloseColumnFilter])
   const sourceColumnCount = mappingMode ? Math.max(worksheet?.columnCount ?? 0, mappingColumnCount ?? 0) : worksheet?.columnCount ?? 0
   const sourceRowCount = worksheet?.rowCount ?? 0
@@ -240,14 +240,13 @@ export function BoqWorksheetGrid({ worksheet, mapping = {}, onMappingChange, hea
         const appliedFilter = columnFilters[column]
         const active = Boolean(appliedFilter && (Array.isArray(appliedFilter.selected) || appliedFilter.condition || appliedFilter.search))
         const headerMatchIndex = matchesByAddress.get(key)
-        const rect = filterMenu?.column === column ? filterMenu.rect : null
+        const trigger = filterMenu?.column === column ? filterMenu.trigger : null
         const width = widthIndex[visibleColumnPositions[index] + 1] - widthIndex[visibleColumnPositions[index]]
         return <th key={column} className={`boq-view-filter-cell${headerMatchIndex !== undefined ? headerMatchIndex === activeMatchIndex ? ' is-search-active' : ' is-search-match' : ''}`} style={{ width, flex: `0 0 ${width}px` }}><span className="boq-view-header-text" title={String(sourceText)} style={{ whiteSpace: smartWrap ? 'pre-wrap' : 'nowrap', overflowWrap: smartWrap ? 'anywhere' : undefined }}>{String(sourceText || '(Blank)')}</span><button type="button" className={`column-filter-trigger${active ? ' is-filtered' : ''}`} aria-label={`Filter ${previewColumnLetter(column)} ${sourceText || 'blank header'}`} aria-expanded={filterMenu?.column === column} onClick={(event) => {
-          const bounds = event.currentTarget.getBoundingClientRect()
           filterTriggerRef.current = event.currentTarget
           onOpenColumnFilter?.(column)
-          setFilterMenu({ column, rect: { left: bounds.left, top: bounds.bottom } })
-        }}><Filter aria-hidden="true" /></button>{filterMenu?.column === column && rect && <ColumnValueFilter label={`${previewColumnLetter(column)} · ${sourceText || '(Blank)'}`} values={columnFilterValues[column] ?? []} current={columnFilters[column]} position={rect} onClose={closeFilterMenu} onApply={(next) => { onColumnFilterChange?.(column, next); closeFilterMenu() }} onClear={() => { onColumnFilterChange?.(column, null); closeFilterMenu() }} />}</th>
+          setFilterMenu({ column, trigger: event.currentTarget })
+        }}><Filter aria-hidden="true" /></button>{filterMenu?.column === column && trigger && <ColumnValueFilter label={`${previewColumnLetter(column)} · ${sourceText || '(Blank)'}`} values={columnFilterValues[column] ?? []} current={columnFilters[column]} triggerElement={trigger} onClose={closeFilterMenu} onApply={(next) => { onColumnFilterChange?.(column, next); closeFilterMenu() }} onClear={() => { onColumnFilterChange?.(column, null); closeFilterMenu() }} />}</th>
       })}{columnWindow.rightWidth > 0 && <th aria-hidden="true" style={{ width: columnWindow.rightWidth, flex: `0 0 ${columnWindow.rightWidth}px`, padding: 0, border: 0 }} />}</tr>}</thead>
       <tbody style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
         {virtualizer.getVirtualItems().map((virtualRow) => {
@@ -304,48 +303,4 @@ function ColumnResizeHandle({ column, width, zoom, onResize, onReset }) {
     const step = event.shiftKey ? 20 : 5
     onResize(Math.max(48, Math.min(800, width + (event.key === 'ArrowRight' ? step : -step))))
   }} />
-}
-
-function ColumnValueFilter({ label, values, current, position, onClose, onApply, onClear }) {
-  const [query, setQuery] = useState('')
-  const [selected, setSelected] = useState(() => current?.selected === null || current?.selected === undefined ? null : new Set(current.selected))
-  const [condition, setCondition] = useState(current?.condition ?? '')
-  const [conditionValue, setConditionValue] = useState(current?.conditionValue ?? '')
-  const [conditionValue2, setConditionValue2] = useState(current?.conditionValue2 ?? '')
-  const [rowSearch, setRowSearch] = useState(current?.search ?? '')
-  const [conditionError, setConditionError] = useState('')
-  const inputRef = useRef(null)
-  const numeric = values.filter(Boolean).length > 0 && values.filter(Boolean).every((value) => Number.isFinite(Number(String(value).replace(/,/g, ''))))
-  const visibleValues = values.filter((value) => !query || (value || '(Blanks)').toLocaleLowerCase().includes(query.toLocaleLowerCase()))
-  useEffect(() => {
-    inputRef.current?.focus()
-    const closeOutside = (event) => { if (!event.target.closest('.boq-column-filter-menu')) onClose() }
-    const onKey = (event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }
-    document.addEventListener('pointerdown', closeOutside)
-    document.addEventListener('keydown', onKey)
-    return () => { document.removeEventListener('pointerdown', closeOutside); document.removeEventListener('keydown', onKey) }
-  }, [onClose])
-  const allSelected = selected === null || values.every((value) => selected.has(value))
-  const toggle = (value) => setSelected((currentSet) => {
-    const next = new Set(currentSet ?? values)
-    if (next.has(value)) next.delete(value)
-    else next.add(value)
-    return next.size === values.length ? null : next
-  })
-  const left = Math.max(8, Math.min(position.left, window.innerWidth - 340))
-  const top = Math.max(8, Math.min(position.top + 4, window.innerHeight - 420))
-  return createPortal(<div className="boq-column-filter-menu" role="dialog" aria-label={`${label} filter`} style={{ left, top }} onPointerDown={(event) => event.stopPropagation()}>
-    <div className="boq-column-filter-title"><strong>Filter {label}</strong><button type="button" aria-label="Close filter" onClick={onClose}><X /></button></div>
-    <label className="boq-column-filter-search">Search values<input ref={inputRef} type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Type to find a value…" /></label>
-    <div className="boq-column-filter-actions"><button type="button" onClick={() => setSelected(null)}>All</button><button type="button" onClick={() => setSelected(new Set())}>None</button><span>{selected === null ? values.length : selected.size} of {values.length}</span></div>
-    <div className="boq-column-filter-values">{visibleValues.slice(0, 200).map((value) => <label key={value}><input type="checkbox" checked={selected === null || selected.has(value)} onChange={() => toggle(value)} /><span>{value || '(Blanks)'}</span></label>)}{!visibleValues.length && <p>No matching values.</p>}{visibleValues.length > 200 && <small>Showing 200 values. Search to narrow the list.</small>}</div>
-    <details className="boq-column-filter-advanced"><summary>Advanced {condition || rowSearch ? '· Active' : '· Optional'}</summary><label>Condition<select value={condition} onChange={(event) => setCondition(event.target.value)}><option value="">No condition</option>{(numeric ? [['equals','Equals'],['notEquals','Does not equal'],['gt','Greater than'],['gte','Greater than or equal'],['lt','Less than'],['lte','Less than or equal'],['between','Between'],['isBlank','Is blank'],['isNotBlank','Is not blank']] : [['contains','Contains'],['notContains','Does not contain'],['equals','Equals'],['notEquals','Does not equal'],['startsWith','Begins with'],['endsWith','Ends with'],['isBlank','Is blank'],['isNotBlank','Is not blank']]).map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>{condition && !['isBlank','isNotBlank'].includes(condition) && <div className="boq-column-condition-inputs"><input aria-label="Filter condition value" value={conditionValue} inputMode={numeric ? 'decimal' : 'text'} onChange={(event) => setConditionValue(event.target.value)} placeholder="Value" />{condition === 'between' && <input aria-label="Upper filter condition value" value={conditionValue2} inputMode="decimal" onChange={(event) => setConditionValue2(event.target.value)} placeholder="And" />}</div>}<label>Filter rows containing<input type="search" value={rowSearch} onChange={(event) => setRowSearch(event.target.value)} placeholder={`Text in ${label}`} /></label></details>
-    {conditionError && <p className="boq-column-condition-error" role="alert">{conditionError}</p>}
-    <div className="boq-column-filter-footer"><button type="button" onClick={onClear}>Clear filter</button><button type="button" onClick={() => {
-      if (numeric && condition && !['isBlank', 'isNotBlank'].includes(condition) && (!conditionValue.trim() || !Number.isFinite(Number(conditionValue.replace(/,/g, ''))) || condition === 'between' && (!conditionValue2.trim() || !Number.isFinite(Number(conditionValue2.replace(/,/g, '')))))) { setConditionError('Enter valid numeric condition values.'); return }
-      if (!numeric && condition && !['isBlank', 'isNotBlank'].includes(condition) && !conditionValue.trim()) { setConditionError('Enter a text condition value.'); return }
-      setConditionError('')
-      onApply({ selected: selected === null || allSelected ? null : [...selected], condition, conditionValue, conditionValue2, search: rowSearch })
-    }}>Apply</button></div>
-  </div>, document.body)
 }

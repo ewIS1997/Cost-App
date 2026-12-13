@@ -75,7 +75,7 @@ export function compareCostSnapshots(before, after, { beforeAssetDigests = new M
     const next = right.get(key)
     if (!next) { changes.push({ type: 'removed', key, before: oldValue }); continue }
     if (oldValue.sheetId !== next.sheetId) changes.push({ type: 'moved', key, before: oldValue, after: next })
-    const fields = ['boqCode', 'resource', 'unit', 'cqbi', 'cr', 'rate', 'override', 'boqQty', 'remark']
+    const fields = ['boqCode', 'resource', 'unit', 'cqbi', 'cr', 'rate', 'boqQty', 'remark']
     const changedFields = fields.filter((field) => oldValue.row[field] !== next.row[field] || oldValue.row.expressions?.[field] !== next.row.expressions?.[field])
     if (changedFields.length) changes.push({ type: 'changed', key, fields: changedFields, before: oldValue, after: next })
   }

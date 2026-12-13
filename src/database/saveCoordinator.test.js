@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createSaveCoordinator } from './saveCoordinator.js'
+import { combineSheetRowDeletionIntents, createSheetRowDeletionIntent } from './repositories.js'
 
 const sheet = (id, value = 0) => ({ id, projectId: 'project', data: { value } })
 
@@ -192,4 +193,35 @@ test('an edit arriving during a write persists the newest snapshot before report
   await coordinator.flushProject('project')
   assert.deepEqual(writes, [1, 2])
   assert.deepEqual(statuses, ['Saving...', 'Saving...', 'Saved'])
+})
+
+test('a failed in-flight deletion retains both deletion intents for the latest retry', async () => {
+  const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]
+  const original = { id: 'one', projectId: 'project', data: { rows } }
+  const afterA = { ...original, data: { rows: rows.slice(1) } }
+  const afterB = { ...original, data: { rows: rows.slice(2) } }
+  let begin, fail
+  const started = new Promise((resolve) => { begin = resolve })
+  const firstWrite = new Promise((_, reject) => { fail = reject })
+  const attempts = []
+  const combinedIntents = []
+  const coordinator = createSaveCoordinator(async (sheet, _, intent) => {
+    attempts.push({ sheet, intent })
+    if (attempts.length === 1) { begin(); await firstWrite }
+  }, async () => {}, (older, newer) => {
+    combinedIntents.push([older, newer])
+    return combineSheetRowDeletionIntents(older, newer)
+  })
+  const firstIntent = createSheetRowDeletionIntent(original, ['a'])
+  const saving = coordinator.saveNow(afterA, firstIntent)
+  await started
+  const secondIntent = createSheetRowDeletionIntent(afterA, ['b'])
+  coordinator.schedule(afterB, secondIntent)
+  fail(new Error('storage unavailable'))
+  await assert.rejects(saving, /storage unavailable/)
+  await coordinator.retry('one')
+  assert.deepEqual(attempts[1].sheet.data.rows, [{ id: 'c' }])
+  assert.deepEqual(combinedIntents, [[firstIntent, secondIntent]])
+  assert.notEqual(attempts[1].intent, firstIntent)
+  assert.notEqual(attempts[1].intent, secondIntent)
 })

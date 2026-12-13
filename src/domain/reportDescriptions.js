@@ -1,6 +1,7 @@
 import { DESCRIPTION_LIMIT } from './constants.js'
 import { normalizeBoqCode, normalizeResourceText } from './normalization.js'
 import { isPopulatedProjectRow } from './projectSummary.js'
+import { hasImportedItemText } from './importedItemTextContent.js'
 
 export const normalizeReportDescription = (value) => normalizeResourceText(value)
 
@@ -22,7 +23,7 @@ export function writeReportDescription(draft, boqCode, value, sourceItemId = nul
     draft.reportItemText ??= {}
     const current = draft.reportItemText[sourceItemId] ?? { description: '', remark: '' }
     const next = { ...current, description }
-    if (!next.description && !next.remark) delete draft.reportItemText[sourceItemId]
+    if (!hasImportedItemText(next)) delete draft.reportItemText[sourceItemId]
     else draft.reportItemText[sourceItemId] = next
     return description
   }

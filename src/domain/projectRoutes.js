@@ -39,6 +39,10 @@ export function projectRoutePath(project, section = 'cost-load') {
   return `/projects/${getProjectRouteSlug(project)}/${section}`
 }
 
+export function shouldStartProjectCostRevision(section, costRevisionState) {
+  return section !== 'revisions' && section !== 'cost-sheet' && costRevisionState === 'released'
+}
+
 export function findProjectByRouteSegment(projects, segment) {
   return projects.find((project) => project.id === segment)
     ?? projects.find((project) => getProjectRouteSlug(project) === segment)

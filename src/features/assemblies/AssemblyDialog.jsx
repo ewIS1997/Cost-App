@@ -95,7 +95,7 @@ export function AssemblyDialog({ project, sheets, assemblies, source, onSave, on
         <p><strong>{sourceSheet?.name ?? 'Unavailable sheet'} / {source?.boqCode}</strong></p>
         <p>{sourceRows.length} resource line{sourceRows.length === 1 ? '' : 's'} will be saved, including lines hidden by the current filter.</p>
         <label>Assembly name<input autoFocus maxLength={100} value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Standard glazed partition" /></label>
-        <ol className="assembly-source-lines">{sourceRows.map((row) => <li key={row.id}>{row.resource || '(unnamed resource)'} <small>{row.unit} · CQBI {row.cqbi ?? 'blank'} · CR {row.cr ?? 'blank'} · Rate {row.rate ?? 'blank'} · BOQ Qty {row.boqQty ?? 'blank'}{row.override !== null ? ` · Override ${row.override}` : ''}{row.remark ? ` · ${row.remark}` : ''}</small></li>)}</ol>
+        <ol className="assembly-source-lines">{sourceRows.map((row) => <li key={row.id}>{row.resource || '(unnamed resource)'} <small>{row.unit} · CQBI {row.cqbi ?? 'blank'} · CR {row.cr ?? 'blank'} · Rate {row.rate ?? 'blank'} · BOQ Qty {row.boqQty ?? 'blank'}{row.remark ? ` · ${row.remark}` : ''}</small></li>)}</ol>
       </div>
       <footer className="modal-actions"><button className="secondary-button" type="button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit">Save assembly</button></footer>
     </form>
@@ -125,7 +125,7 @@ export function AssemblyDialog({ project, sheets, assemblies, source, onSave, on
           <p className="assembly-source-caption">ASSEMBLY CONTENTS</p>
           <div className="assembly-summary-title"><strong>{assembly.name}</strong><span>{assembly.rows.length} lines</span></div>
           <p className="assembly-source-caption">Saved from {assembly.sourceSheetName} / {assembly.sourceBoqCode}</p>
-          <details className="assembly-resource-details"><summary>Inspect resource lines</summary><ol>{assembly.rows.map((row, index) => <li key={`${row.resource}-${row.unit}-${index}`}>{row.resource || '(unnamed resource)'} <small>{row.unit} · CQBI {row.cqbi ?? 'blank'} · CR {row.cr ?? 'blank'} · Rate {row.rate ?? 'blank'} · BOQ Qty {row.boqQty ?? 'blank'}{row.override !== null ? ` · Override ${row.override}` : ''}{row.remark ? ` · ${row.remark}` : ''}</small></li>)}</ol></details>
+          <details className="assembly-resource-details"><summary>Inspect resource lines</summary><ol>{assembly.rows.map((row, index) => <li key={`${row.resource}-${row.unit}-${index}`}>{row.resource || '(unnamed resource)'} <small>{row.unit} · CQBI {row.cqbi ?? 'blank'} · CR {row.cr ?? 'blank'} · Rate {row.rate ?? 'blank'} · BOQ Qty {row.boqQty ?? 'blank'}{row.remark ? ` · ${row.remark}` : ''}</small></li>)}</ol></details>
         </section>
         <section className="assembly-destination-panel">
           <div className="assembly-panel-heading"><div><h3>Destinations</h3><p>Select BOQ items from any sheet in this project.</p></div><span>{targets.length} selected</span></div>

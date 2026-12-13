@@ -9,10 +9,13 @@ import { createBlankRow, createId, createProjectRecord, createSheetRecord } from
 import { executeResourceReplacement } from '../features/cost-grid/executeResourceReplacement.js'
 import { DATABASE_NAME } from '../domain/constants.js'
 import { commitOriginalBoqImport, isProjectPristineForBoqImport, isSheetPristineForBoqImport } from './boqRepository.js'
-import { clearLearnedRemarkWords, createNextProjectRevision, createProjectWithFirstSheet, createSheetRowDeletionIntent, deleteAllLocalData, deleteProject, duplicateProject, duplicateSheet, exportAllProjectsSnapshot, exportProjectSnapshot, importProjectAsNew, listLearnedRemarkWords, replaceAllProjects, saveReportTableChanges, saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp, selectProjectRevision } from './repositories.js'
+import { clearLearnedRemarkWords, combineSheetRowDeletionIntents, createNextProjectRevision, createProjectWithFirstSheet, createSheetRowDeletionIntent, deleteAllLocalData, deleteProject, duplicateProject, duplicateSheet, exportAllProjectsSnapshot, exportProjectSnapshot, importProjectAsNew, listLearnedRemarkWords, replaceAllProjects, saveReportTableChanges, saveSheetAndProjectTimestamp, saveSheetsAndProjectTimestamp, selectProjectRevision } from './repositories.js'
+import { createSaveCoordinator } from './saveCoordinator.js'
 import { validateAllProjectsBackup } from '../domain/validation.js'
 import { migrateBackup } from './migrations.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
+import { buildBoqImportPlan } from '../features/upload-boq/boqImportPlan.js'
+import { createProjectSummaryRows } from '../domain/reportRows.js'
 
 async function fixture() {
   await database.delete()
@@ -75,6 +78,31 @@ test('BOQ import is project-scoped, persisted atomically, and second upload is r
   assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).workbookId, value.metadata.workbookId)
   assert.equal(await (await database.boqWorkbookBlobs.get(value.metadata.workbookId)).blob.text(), 'original bytes')
   await assert.rejects(commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob }), /already has an original BOQ/)
+  await database.close(); await database.delete()
+})
+
+test('mapped workbook BOQ units survive import, reload, and project backup with duplicate codes', async () => {
+  const value = await fixture()
+  const workbook = new ExcelJS.Workbook()
+  const boq = workbook.addWorksheet('BOQ')
+  boq.addRow(['Code', 'Description', 'Qty', 'Unit'])
+  boq.addRow(['DUP', 'First', 2, 'm²'])
+  boq.addRow(['DUP', 'Second', 3, 'm³'])
+  const bytes = await workbook.xlsx.writeBuffer()
+  const parsed = new ExcelJS.Workbook()
+  await parsed.xlsx.load(bytes)
+  const plan = buildBoqImportPlan({ workbook: parsed, worksheetIndex: 0, firstRow: 2, lastRow: 3, columns: { boqCode: 'A', description: 'B', boqQty: 'C', unit: 'D' }, targetSheet: value.sheet })
+  const metadata = { ...value.metadata, firstRow: 2, lastRow: 3, columns: plan.mapping, references: plan.references.map((reference) => ({ ...reference, workbookId: value.metadata.workbookId })) }
+  await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: plan.candidateSheet, metadata, blob: new Blob([bytes], { type: value.metadata.mimeType }) })
+  const saved = await database.sheets.get(value.sheet.id)
+  const sourceId = plan.rows[0].sourceItemId
+  saved.data.rows.push({ ...createBlankRow(), sourceItemId: sourceId, boqCode: 'DUP', unit: 'hr', boqQty: 2 })
+  assert.deepEqual(createProjectSummaryRows([saved]).map((item) => item.unit), ['m²', 'm³'])
+  await database.sheets.put(saved)
+  const reloaded = await database.sheets.get(value.sheet.id)
+  assert.deepEqual(createProjectSummaryRows([reloaded]).map((item) => item.unit), ['m²', 'm³'])
+  const snapshot = await exportProjectSnapshot(value.project.id)
+  assert.deepEqual(createProjectSummaryRows(snapshot.sheets).map((item) => item.unit), ['m²', 'm³'])
   await database.close(); await database.delete()
 })
 
@@ -415,6 +443,36 @@ test('two rapid explicit row deletions compose into one authorized save', async 
   assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references.length, 1)
   useWorkspaceStore.getState().clear()
   await database.close(); await database.delete()
+})
+
+test('failed in-flight imported row deletion retains subsequent deletion authorization on retry', async () => {
+  const value = await fixture()
+  await commitOriginalBoqImport({ projectId: value.project.id, expectedSheetId: value.sheet.id, candidateSheet: value.candidateSheet, metadata: value.metadata, blob: value.blob })
+  const saved = await database.sheets.get(value.sheet.id)
+  const other = { ...createBlankRow(), boqCode: 'OTHER' }
+  await saveSheetAndProjectTimestamp({ ...saved, data: { ...saved.data, rows: [...saved.data.rows, other] } })
+  const original = await database.sheets.get(value.sheet.id)
+  const afterFirst = { ...original, data: { ...original.data, rows: original.data.rows.slice(1), reportItemText: {} } }
+  const afterSecond = { ...afterFirst, data: { ...afterFirst.data, rows: [] } }
+  let signalStarted, failWrite
+  const started = new Promise((resolve) => { signalStarted = resolve })
+  const firstWrite = new Promise((_, reject) => { failWrite = reject })
+  let attempts = 0
+  const coordinator = createSaveCoordinator(async (sheet, timestamp, intent) => {
+    if (++attempts === 1) { signalStarted(); await firstWrite }
+    return saveSheetAndProjectTimestamp(sheet, timestamp, intent)
+  }, saveSheetsAndProjectTimestamp, combineSheetRowDeletionIntents)
+  try {
+    const saving = coordinator.saveNow(afterFirst, createSheetRowDeletionIntent(original, [original.data.rows[0].id]))
+    await started
+    coordinator.schedule(afterSecond, createSheetRowDeletionIntent(afterFirst, [other.id]))
+    failWrite(new Error('storage unavailable'))
+    await assert.rejects(saving, /storage unavailable/)
+    assert.equal((await database.sheets.get(value.sheet.id)).data.rows.length, 2)
+    await coordinator.retry(value.sheet.id)
+    assert.equal((await database.sheets.get(value.sheet.id)).data.rows.length, 0)
+    assert.equal((await database.boqSheetWorkbooks.get(value.sheet.id)).references.length, 1)
+  } finally { await database.close(); await database.delete() }
 })
 
 for (const column of ['Y', 'Z', 'AA', 'YZ', 'ZZ', 'XFD']) test(`import commit accepts valid ${column} mapping`, async () => {
