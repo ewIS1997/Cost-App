@@ -19,6 +19,7 @@ export function ProjectsPage() {
     finally { setLoading(false) }
   }, [])
   useEffect(() => {
+    useWorkspaceStore.getState().setResourceClipboard(null)
     let current = true
     listProjectsWithSheetCounts().then((items) => { if (current) setProjects(items) })
       .catch((error) => { if (current) { setLoadError(error.message); notify(`Unable to load projects: ${error.message}`, 'error') } })

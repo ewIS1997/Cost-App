@@ -6,7 +6,7 @@ export function clipboardCellValue(row, key) {
 }
 
 function copiedValue(row, key) {
-  return key === 'cost' || key === 'usedCost' || key === 'totalCost'
+  return key === 'cost' || key === 'totalCost'
     ? getRowDerivedValues(row)[key] ?? '' : clipboardCellValue(row, key)
 }
 

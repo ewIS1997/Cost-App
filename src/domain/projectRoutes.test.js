@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canonicalProjectRoutePath, createProjectRevisionName, createUniqueProjectRouteSlug, findProjectByRouteSegment, getProjectRouteSlug, projectRoutePath, slugifyProjectName, validateProjectRouteIdentities } from './projectRoutes.js'
+import { canonicalProjectRoutePath, createProjectRevisionName, createUniqueProjectRouteSlug, findProjectByRouteSegment, getProjectRouteSlug, projectRoutePath, shouldStartProjectCostRevision, slugifyProjectName, validateProjectRouteIdentities } from './projectRoutes.js'
 
 test('project name slugs are readable and do not contain generated IDs', () => {
   assert.equal(slugifyProjectName('Riverside Community Centre — Estimate'), 'riverside-community-centre-estimate')
@@ -38,6 +38,13 @@ test('canonical routes preserve each requested project section for slugs, aliase
     assert.equal(canonicalProjectRoutePath([project], project.id, section), expected)
   }
   assert.equal(canonicalProjectRoutePath([project], 'missing-project', 'reports'), null)
+})
+
+test('released Cost Sheet remains read-only while editable pages keep the existing revision transition', () => {
+  assert.equal(shouldStartProjectCostRevision('cost-sheet', 'released'), false)
+  assert.equal(shouldStartProjectCostRevision('revisions', 'released'), false)
+  assert.equal(shouldStartProjectCostRevision('cost-load', 'released'), true)
+  assert.equal(shouldStartProjectCostRevision('cost-sheet', 'draft'), false)
 })
 
 test('unique route slugs reserve project IDs and route identity validation rejects conflicts', () => {

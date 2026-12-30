@@ -1,15 +1,18 @@
 import { getRowDerivedValues } from './calculations.js'
 import { normalizeBoqCode } from './normalization.js'
 
-export function summarizeBoqItemCosts(rows = []) {
+const includeEveryRow = () => true
+
+export function summarizeBoqItemCosts(rows = [], { includeCostRow = includeEveryRow, itemKey } = {}) {
   const summaries = new Map()
   for (const row of rows) {
     const code = normalizeBoqCode(row.boqCode)
     if (!code) continue
-    if (!summaries.has(code)) summaries.set(code, { code, totalCost: 0, maxBoqQty: null })
-    const summary = summaries.get(code)
+    const key = itemKey ? itemKey(row) : code
+    if (!summaries.has(key)) summaries.set(key, { code, totalCost: 0, maxBoqQty: null })
+    const summary = summaries.get(key)
     const totalCost = getRowDerivedValues(row).totalCost
-    if (typeof totalCost === 'number' && Number.isFinite(totalCost)) summary.totalCost += totalCost
+    if (includeCostRow(row) && typeof totalCost === 'number' && Number.isFinite(totalCost)) summary.totalCost += totalCost
     if (typeof row.boqQty === 'number' && Number.isFinite(row.boqQty)) {
       summary.maxBoqQty = summary.maxBoqQty === null ? row.boqQty : Math.max(summary.maxBoqQty, row.boqQty)
     }

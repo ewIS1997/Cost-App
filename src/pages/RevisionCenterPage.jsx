@@ -162,7 +162,7 @@ export function RevisionCenterPage() {
             <div><span>Indicative Selling Price</span><strong>{formatRevisionMoney(revision.summary.totalPrice, preferences)}</strong></div>
             <div><span>Total BoQ Items</span><strong>{revision.summary.boqItemCount.toLocaleString()}</strong></div>
           </div>}
-          <p className="revision-price-note">Indicative estimate: calculated cost divided by this revision’s Cost Share, rounded once. It may differ from the downloadable priced BOQ, which rounds each imported item’s unit price before multiplying by quantity. Use the priced BOQ for its issued amounts.</p>
+          <p className="revision-price-note">Resource pricing uses rounded BOQ unit rates. Legacy estimates may use the original Cost Share. Downloaded workbooks use their original quantities.</p>
           {onlyRevision && <p className="revision-last-note">The last revision cannot be deleted here. Use Delete project on the Projects page to remove the entire project.</p>}
         </div>
         <div className="revision-card-actions">

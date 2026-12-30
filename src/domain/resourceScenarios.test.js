@@ -17,7 +17,7 @@ test('previews multiple resource rates across sheets and evaluates arithmetic ex
   assert.equal(preview.expectedRows.length, 3)
 })
 
-test('respects cost overrides and separates newly priced and incomplete rows', () => {
+test('ignores legacy cost overrides and separates newly priced and incomplete rows', () => {
   const sheets = [makeSheet('s', [
     makeRow('known', { rate: 10 }),
     makeRow('override', { override: 40 }),
@@ -26,11 +26,11 @@ test('respects cost overrides and separates newly priced and incomplete rows', (
   ])]
   const key = getProjectResourceKey('Concrete', 'm³')
   const preview = buildResourceScenarioPreview(sheets, { [key]: '20' })
-  assert.equal(preview.items[0].impact, 60)
+  assert.equal(preview.items[0].impact, 120)
   assert.equal(preview.items[0].newlyPricedRows, 1)
   assert.equal(preview.items[0].newlyPricedCost, 120)
   assert.equal(preview.incompleteRows, 1)
-  assert.equal(preview.currentKnownCost, 180)
+  assert.equal(preview.currentKnownCost, 120)
   assert.equal(preview.projectedKnownCost, 360)
 })
 

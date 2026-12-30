@@ -48,7 +48,7 @@ export function buildBoqImportPlan({ workbook, worksheetIndex, firstRow, lastRow
     }
     const row = { ...createBlankRow(), boqCode: normalizeBoqCode(originalCode), resource: '', cqbi: null, cr: null, rate: null, override: null, boqQty: quantity.value, unit: optional.unit ?? '', sourceItemId }
     rows.push(row)
-    reportItemText[sourceItemId] = { description: optional.description ?? '', remark: optional.remark ?? '' }
+    reportItemText[sourceItemId] = { description: optional.description ?? '', remark: optional.remark ?? '', unit: optional.unit ?? '' }
     references.push({ sourceItemId, workbookId: null, worksheetName: worksheet.name, worksheetIndex, excelRow, originalCode, originalCodeCellText: code.fingerprint, importBoqQty: quantity.value })
   }
   const examined = range.lastRow - range.firstRow + 1

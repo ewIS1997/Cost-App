@@ -15,7 +15,7 @@ export function createAssemblySnapshot({ projectId, name, sourceSheetName, sourc
   if (new Set(sourceRows.map((row) => row.sourceItemId ?? 'legacy')).size > 1) throw new Error(`BOQ ${code} identifies multiple items. Save an assembly only after the item can be selected unambiguously.`)
   return {
     id, projectId, name: normalizedName, sourceSheetName: normalizeText(sourceSheetName), sourceBoqCode: code,
-    rows: sourceRows.map((row) => Object.fromEntries(RESOURCE_FIELDS.map((key) => [key, row[key]]))),
+    rows: sourceRows.map((row) => Object.fromEntries(RESOURCE_FIELDS.map((key) => [key, key === 'override' ? null : row[key]]))),
     createdAt: timestamp, updatedAt: timestamp,
   }
 }
@@ -60,7 +60,7 @@ export function applyAssemblyToSheet({ sheet, assembly, destinationCode, mode = 
     if (missing.length) throw new Error(`Current rates are unavailable for: ${missing.map((row) => row.resource || '(unnamed resource)').join(', ')}.`)
   }
   const replacementRows = copyResourcesToBoq(assembly.rows, destinationRows, code, createRowId, { preserveDestinationCqbi: cqbiMode === 'destination' })
-    .map((row) => rateMode === 'current' ? { ...row, rate: currentRates.get(getProjectResourceKey(row.resource, row.unit)) } : row)
+    .map((row) => ({ ...row, override: null, ...(rateMode === 'current' ? { rate: currentRates.get(getProjectResourceKey(row.resource, row.unit)) } : {}) }))
   const firstIndex = rows.findIndex((row) => normalizeBoqCode(row.boqCode) === code)
   const lastIndex = rows.reduce((last, row, index) => normalizeBoqCode(row.boqCode) === code ? index : last, -1)
   const nextRows = rows.filter((row) => mode !== 'replace' || normalizeBoqCode(row.boqCode) !== code)

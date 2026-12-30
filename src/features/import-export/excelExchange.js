@@ -19,6 +19,7 @@ const HEADER_ALIASES = {
 
 const normalizeHeader = (value) => String(value ?? '').trim().toLocaleLowerCase().replace(/[^a-z0-9]/g, '')
 const isBlank = (value) => value === null || value === undefined || (typeof value === 'string' && value.trim() === '')
+const includeEveryRow = () => true
 
 function safeFilePart(value) {
   // Control characters are explicitly stripped from downloaded filenames.
@@ -28,10 +29,10 @@ function safeFilePart(value) {
 }
 
 const SUMMARY_HEADERS = ['BQ Code', 'BQ Item Description', 'Unit Price', 'Total Price', 'Remark', 'BOQ Quantity']
-const RESOURCE_HEADERS = ['Resource Name', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override Cost', 'Used Cost', 'Total Cost']
-const WIDTHS = [32, 36, 20, 20, 42, 18, 20, 20, 20]
+const RESOURCE_HEADERS = ['Resource Name', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Total Cost']
+const WIDTHS = [32, 36, 20, 20, 42, 18, 20]
 const SUMMARY_COLUMN = { unitPrice: 3, totalPrice: 4, quantity: 6 }
-const RESOURCE_COLUMN = { cqbi: 2, cr: 4, rate: 5, cost: 6, override: 7, usedCost: 8, totalCost: 9, quantity: 10 }
+const RESOURCE_COLUMN = { cqbi: 2, cr: 4, rate: 5, cost: 6, totalCost: 7, quantity: 8 }
 const QUANTITY_FORMAT = '#,##0.########;[Red]-#,##0.########;0'
 const MONEY_FORMAT = '#,##0.00;[Red]-#,##0.00;0.00'
 const RESOURCE_NUMBER_FORMAT = QUANTITY_FORMAT
@@ -62,7 +63,7 @@ function itemKey(row) {
 
 function hasResourceLoading(row) {
   return Boolean(String(row.resource ?? '').trim() || String(row.unit ?? '').trim())
-    || [row.cqbi, row.cr, row.rate, row.override].some((value) => value !== null && value !== undefined)
+    || [row.cqbi, row.cr, row.rate].some((value) => value !== null && value !== undefined)
 }
 
 function buildSections(sheet) {
@@ -73,7 +74,7 @@ function buildSections(sheet) {
     if (hasResourceLoading(row)) rows.push(row)
     rowsByItem.set(key, rows)
   }
-  return createProjectSummaryRows([sheet]).map((summary) => ({
+  return createProjectSummaryRows([sheet], [], { includeCostRow: includeEveryRow }).map((summary) => ({
     summary,
     rows: rowsByItem.get(summary.sourceItemId ? `import:${summary.sourceItemId}` : `legacy:${summary.boqCode}`) ?? [],
   }))
@@ -177,23 +178,22 @@ function writeSection(worksheet, { summary, rows }, index) {
   rows.forEach((resource, rowIndex) => {
     const derived = getRowDerivedValues(resource)
     const line = worksheet.addRow([resource.resource ?? '', excelNumericInput(resource, 'cqbi'), resource.unit ?? '', excelNumericInput(resource, 'cr'),
-      excelNumericInput(resource, 'rate'), null, excelNumericInput(resource, 'override'), null, null, excelNumericInput(resource, 'boqQty')])
+      excelNumericInput(resource, 'rate'), null, null, excelNumericInput(resource, 'boqQty')])
     styleValues(line, RESOURCE_HEADERS.length, (index + rowIndex) % 2 === 0)
     for (const column of [RESOURCE_COLUMN.cqbi, RESOURCE_COLUMN.cr]) line.getCell(column).numFmt = QUANTITY_FORMAT
-    for (const column of [RESOURCE_COLUMN.rate, RESOURCE_COLUMN.cost, RESOURCE_COLUMN.override, RESOURCE_COLUMN.usedCost, RESOURCE_COLUMN.totalCost]) {
+    for (const column of [RESOURCE_COLUMN.rate, RESOURCE_COLUMN.cost, RESOURCE_COLUMN.totalCost]) {
       line.getCell(column).numFmt = RESOURCE_NUMBER_FORMAT
     }
-    for (const column of [RESOURCE_COLUMN.cqbi, RESOURCE_COLUMN.cr, RESOURCE_COLUMN.rate, RESOURCE_COLUMN.override]) {
+    for (const column of [RESOURCE_COLUMN.cqbi, RESOURCE_COLUMN.cr, RESOURCE_COLUMN.rate]) {
       const cell = line.getCell(column)
       shadeCell(cell, COLORS.input)
       cell.alignment = { vertical: 'top', horizontal: 'right', wrapText: true }
     }
     const number = line.number
     setCalculatedCell(line.getCell(RESOURCE_COLUMN.cost), `IF(COUNT(B${number},D${number},E${number})=3,B${number}*D${number}*E${number},"")`, derived.cost)
-    setCalculatedCell(line.getCell(RESOURCE_COLUMN.usedCost), `IF(ISNUMBER(G${number}),G${number},IF(ISNUMBER(F${number}),F${number},""))`, derived.usedCost)
-    setCalculatedCell(line.getCell(RESOURCE_COLUMN.totalCost), `IF(AND(ISNUMBER(H${number}),ISNUMBER(J${number})),H${number}*J${number},"")`, derived.totalCost)
+    setCalculatedCell(line.getCell(RESOURCE_COLUMN.totalCost), `IF(AND(ISNUMBER(F${number}),ISNUMBER(H${number})),F${number}*H${number},"")`, derived.totalCost)
   })
-  const totalPriceFormula = rows.length ? `SUM(I${firstResourceRow}:I${worksheet.rowCount})` : 'SUM(0)'
+  const totalPriceFormula = rows.length ? `SUM(G${firstResourceRow}:G${worksheet.rowCount})` : 'SUM(0)'
   const summaryNumber = summaryRow.number
   setCalculatedCell(summaryRow.getCell(SUMMARY_COLUMN.totalPrice), totalPriceFormula, summary.totalCost)
   setCalculatedCell(summaryRow.getCell(SUMMARY_COLUMN.unitPrice),
@@ -307,6 +307,35 @@ function readNumber(row, index, label, excelRow) {
   return parsed.value
 }
 
+const matchesHeaders = (row, headers) => headers.every((header, index) => normalizeHeader(row[index]) === normalizeHeader(header))
+
+function parseReviewWorksheet(matrix) {
+  const rows = []
+  let code = '', resourceSection = false
+  for (let index = 0; index < matrix.length; index += 1) {
+    const values = matrix[index] ?? []
+    if (matchesHeaders(values, SUMMARY_HEADERS)) {
+      const summaryValues = matrix[++index] ?? []
+      code = readText(summaryValues, 0, 'boqCode')
+      if (code === 'UNASSIGNED') code = ''
+      resourceSection = false
+      continue
+    }
+    if (matchesHeaders(values, RESOURCE_HEADERS)) { resourceSection = true; continue }
+    if (!resourceSection || values.every(isBlank)) continue
+    const row = createBlankRow()
+    row.boqCode = code
+    row.resource = readText(values, 0, 'resource')
+    row.cqbi = readNumber(values, RESOURCE_COLUMN.cqbi - 1, 'CQBI', index + 1)
+    row.unit = readText(values, 2, 'unit')
+    row.cr = readNumber(values, RESOURCE_COLUMN.cr - 1, 'CR', index + 1)
+    row.rate = readNumber(values, RESOURCE_COLUMN.rate - 1, 'Rate', index + 1)
+    row.boqQty = readNumber(values, RESOURCE_COLUMN.quantity - 1, 'BOQ Qty', index + 1)
+    rows.push(row)
+  }
+  return rows
+}
+
 export async function parseCostLoadExcel(file) {
   if (!file) throw new Error('Choose an Excel workbook to import.')
   if (file.size > EXCEL_IMPORT_LIMIT) throw new Error(`Excel workbooks must be ${Math.round(EXCEL_IMPORT_LIMIT / (1024 * 1024))} MB or smaller.`)
@@ -318,12 +347,14 @@ export async function parseCostLoadExcel(file) {
     // Keep empty worksheet rows so array indexes continue to equal Excel row numbers.
     const matrix = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, raw: true, defval: null, blankrows: true, range: 0 })
     const headerRowIndex = matrix.findIndex((row) => indexHeaders(row).boqCode !== undefined)
-    return { name, matrix, headerRowIndex, indexes: headerRowIndex >= 0 ? indexHeaders(matrix[headerRowIndex]) : null }
+    const review = matrix.some((row) => matchesHeaders(row, SUMMARY_HEADERS)) && matrix.some((row) => matchesHeaders(row, RESOURCE_HEADERS))
+    return { name, matrix, review, headerRowIndex, indexes: headerRowIndex >= 0 ? indexHeaders(matrix[headerRowIndex]) : null }
   })
-  const validCandidates = candidates.filter((candidate) => candidate.indexes)
+  const validCandidates = candidates.filter((candidate) => candidate.indexes || candidate.review)
   const selected = validCandidates.find((candidate) => candidate.name.trim().toLocaleLowerCase() === 'boq template') ?? validCandidates[0]
   if (!selected) throw new Error('Could not find a supported BOQ Code header in any Excel worksheet.')
   const { name: sheetName, matrix, headerRowIndex, indexes } = selected
+  if (selected.review) return { rows: parseReviewWorksheet(matrix), sourceSheetName: sheetName }
 
   const rows = []
   for (let sourceIndex = headerRowIndex + 1; sourceIndex < matrix.length; sourceIndex++) {
@@ -336,10 +367,9 @@ export async function parseCostLoadExcel(file) {
     const cqbi = readNumber(values, indexes.cqbi, 'CQBI', excelRow)
     const cr = readNumber(values, indexes.cr, 'CR', excelRow)
     const rate = readNumber(values, indexes.rate, 'Rate', excelRow)
-    const override = readNumber(values, indexes.override, 'Override', excelRow)
     const boqQty = readNumber(values, indexes.boqQty, 'BOQ Qty', excelRow)
     const anyValue = Boolean(code || resource || unit || remark)
-      || [cqbi, cr, rate, override, boqQty].some((value) => value !== null)
+      || [cqbi, cr, rate, boqQty].some((value) => value !== null)
     if (!anyValue) continue
 
     const row = createBlankRow()
@@ -349,7 +379,7 @@ export async function parseCostLoadExcel(file) {
     row.unit = unit
     row.cr = cr
     row.rate = rate
-    row.override = override
+    row.override = null
     row.boqQty = boqQty
     row.remark = remark
     rows.push(row)

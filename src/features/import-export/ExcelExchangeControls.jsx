@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Download, Upload } from 'lucide-react'
+import { Download, Upload, Sheet, ArrowDownToLine, ArrowUpFromLine } from 'lucide-react'
+import { ExpandingToolButton } from '../../components/ExpandingToolButton.jsx'
 import { Modal } from '../../components/Modal.jsx'
 import { COLUMN_KEYS } from '../../domain/columns.js'
 import { DEFAULT_FILTER } from '../../domain/constants.js'
@@ -10,7 +11,7 @@ import { exportCostLoadToExcel, parseCostLoadExcel } from './excelExchange.js'
 import { listSheetAttachments } from '../../database/repositories.js'
 import { loadBoqWorkbookMetadata } from '../../database/boqRepository.js'
 
-export function ExcelExchangeControls({ projectName, sheet, actionsRef, importStatusId, onStatusChange, readOnly = false }) {
+export function ExcelExchangeControls({ projectName, sheet, actionsRef, importStatusId, onStatusChange, readOnly = false, iconOnly = false }) {
   const fileInputRef = useRef(null)
   const [pendingImport, setPendingImport] = useState(null)
   const [importing, setImporting] = useState(false)
@@ -82,8 +83,8 @@ export function ExcelExchangeControls({ projectName, sheet, actionsRef, importSt
   return <>
     <div className="excel-exchange-controls cost-toolbar-group-actions">
       <input ref={fileInputRef} className="visually-hidden" type="file" accept=".xlsx,.xls,.xlsm" aria-label="Choose Excel workbook to import" onChange={selectFile} />
-      <button type="button" className="tool-button" onClick={() => void exportExcel()} title="Export a grouped workbook for review; this layout cannot be imported as a worksheet replacement."><Download aria-hidden="true" /><span>Export Excel</span></button>
-      <button type="button" className="tool-button" onClick={openImport} disabled={readOnly || importing || linked} aria-describedby={linked && importStatusId ? importStatusId : undefined} title={readOnly ? 'Start a new revision before importing changes.' : linked ? 'Import Excel replacement is blocked for workbook-backed projects.' : 'Import an Excel workbook into the active worksheet'}><Upload aria-hidden="true" /><span>{importing ? 'Importing…' : 'Import Excel'}</span></button>
+      {iconOnly ? <ExpandingToolButton label="Export Excel" onClick={() => void exportExcel()} title="Export a grouped workbook for review; this layout cannot be imported as a worksheet replacement."><span className="excel-tool-icon" aria-hidden="true"><Sheet /><ArrowDownToLine /></span></ExpandingToolButton> : <button type="button" className="tool-button" aria-label="Export Excel" onClick={() => void exportExcel()} title="Export a grouped workbook for review; this layout cannot be imported as a worksheet replacement."><Download aria-hidden="true" /><span>Export Excel</span></button>}
+      {iconOnly ? <ExpandingToolButton label={importing ? 'Importing…' : 'Import Excel'} onClick={openImport} disabled={readOnly || importing || linked} aria-describedby={linked && importStatusId ? importStatusId : undefined} title={readOnly ? 'Start a new revision before importing changes.' : linked ? 'Import Excel replacement is blocked for workbook-backed projects.' : 'Import an Excel workbook into the active worksheet'}><span className="excel-tool-icon" aria-hidden="true"><Sheet /><ArrowUpFromLine /></span></ExpandingToolButton> : <button type="button" className="tool-button" aria-label={importing ? 'Importing…' : 'Import Excel'} onClick={openImport} disabled={readOnly || importing || linked} aria-describedby={linked && importStatusId ? importStatusId : undefined} title={readOnly ? 'Start a new revision before importing changes.' : linked ? 'Import Excel replacement is blocked for workbook-backed projects.' : 'Import an Excel workbook into the active worksheet'}><Upload aria-hidden="true" /><span>{importing ? 'Importing…' : 'Import Excel'}</span></button>}
     </div>
     {pendingImport && <Modal title="Replace active worksheet?" onClose={() => setPendingImport(null)}>
       <div className="modal-body">

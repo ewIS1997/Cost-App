@@ -75,7 +75,7 @@ test('exposes a shared rate equation only when every matching row has the same e
   assert.equal(missingRate.rateExpression, null)
 })
 
-test('aggregates project resource total cost across sheets, honoring row overrides', () => {
+test('aggregates project resource total cost across sheets, ignoring legacy overrides', () => {
   const groups = summarizeProjectResources([
     sheet('second', [row('b', { boqQty: 4 }), row('override', { resource: 'Steel', unit: 'kg', override: 10 })], 1),
     sheet('first', [row('a'), row('missing', { resource: 'Steel', unit: 'kg', rate: null })], 0),
@@ -83,11 +83,11 @@ test('aggregates project resource total cost across sheets, honoring row overrid
   const glass = groups.find((group) => group.name === 'Glass')
   const steel = groups.find((group) => group.name === 'Steel')
   assert.equal(glass.totalCost, 3500)
-  assert.equal(glass.costPercentage, 3500 / 3530 * 100)
-  assert.equal(steel.totalCost, 30)
+  assert.equal(glass.costPercentage, 3500 / 5000 * 100)
+  assert.equal(steel.totalCost, 1500)
   assert.equal(steel.incompleteCostLines, 1)
-  assert.equal(steel.costPercentage, 30 / 3530 * 100)
-  assert.equal(glass.projectTotalCost, 3530)
+  assert.equal(steel.costPercentage, 1500 / 5000 * 100)
+  assert.equal(glass.projectTotalCost, 5000)
 })
 
 test('includes unassigned project rows in resource totals and preserves item references', () => {
@@ -99,8 +99,8 @@ test('includes unassigned project rows in resource totals and preserves item ref
 
 test('preserves calculated zero costs and leaves percentages blank for a zero-cost project', () => {
   const groups = summarizeProjectResources([sheet('zero', [
-    row('zero', { override: 0 }),
-    row('also-zero', { resource: 'Wood', override: 0 }),
+    row('zero', { rate: 0, override: 10 }),
+    row('also-zero', { resource: 'Wood', rate: 0, override: 10 }),
   ])])
   assert.deepEqual(groups.map((group) => group.totalCost), [0, 0])
   assert.deepEqual(groups.map((group) => group.costPercentage), [null, null])

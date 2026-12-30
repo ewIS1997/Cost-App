@@ -1,6 +1,8 @@
 import { ROW_LIMIT } from './constants.js'
 import { normalizeBoqCode } from './normalization.js'
 import { validateProject, validateWorksheet } from './validation.js'
+import { itemKey, unassignedItemKey } from './boqItemIdentity.js'
+import { hasImportedItemText } from './importedItemTextContent.js'
 
 /** Plan an all-or-nothing move of selected Summary items from Unassigned to a sheet. */
 export function planUnassignedReportAssignment({ project, sheets = [], unassignedItems = [], selectedItemIds = [], destinationSheetId }) {
@@ -47,8 +49,10 @@ export function planUnassignedReportAssignment({ project, sheets = [], unassigne
       : (nextDestination.data.reportRemarks ?? {})
     const existingDescription = item.sourceItemId ? descriptionMap[item.sourceItemId]?.description : descriptionMap[code]
     const existingRemark = item.sourceItemId ? remarkMap[item.sourceItemId]?.remark : remarkMap[code]
+    const existingUnit = item.sourceItemId ? descriptionMap[item.sourceItemId]?.unit : undefined
     if (existingDescription && item.description && existingDescription !== item.description) throw new Error(`BOQ item ${code} has a different Description on worksheet "${destination.name}".`)
     if (existingRemark && item.remark && existingRemark !== item.remark) throw new Error(`BOQ item ${code} has a different Reports Remark on worksheet "${destination.name}".`)
+    if (existingUnit !== undefined && item.boqUnit !== undefined && existingUnit !== item.boqUnit) throw new Error(`BOQ item ${code} has a different BOQ Unit on worksheet "${destination.name}".`)
 
     const movedRows = structuredClone(item.rows).map((row) => ({ ...row, boqCode: code }))
     if (destinationRows.length + movedRows.length > ROW_LIMIT) throw new Error(`Worksheet "${destination.name}" would exceed ${ROW_LIMIT.toLocaleString()} resource rows.`)
@@ -56,8 +60,8 @@ export function planUnassignedReportAssignment({ project, sheets = [], unassigne
     if (item.sourceItemId) {
       nextDestination.data.reportItemText ??= {}
       const current = nextDestination.data.reportItemText[item.sourceItemId] ?? { description: '', remark: '' }
-      const next = { ...current, description: item.description || current.description, remark: item.remark || current.remark }
-      if (next.description || next.remark) nextDestination.data.reportItemText[item.sourceItemId] = next
+      const next = { ...current, description: item.description || current.description, remark: item.remark || current.remark, ...(item.boqUnit !== undefined ? { unit: item.boqUnit } : {}) }
+      if (hasImportedItemText(next)) nextDestination.data.reportItemText[item.sourceItemId] = next
     } else {
       nextDestination.data.reportDescriptions ??= {}
       nextDestination.data.reportRemarks ??= {}
@@ -77,9 +81,17 @@ export function planUnassignedReportAssignment({ project, sheets = [], unassigne
     const errors = validateWorksheet(sheet.data)
     if (errors.length) throw new Error(errors[0])
   }
-  const nextProject = { ...project, unassignedItems: nextUnassignedItems }
+  const boqCategoryAssignments = { ...(project.boqCategoryAssignments ?? {}) }
+  for (const item of selectedItems) {
+    const sourceKey = unassignedItemKey(item)
+    const destinationKey = itemKey(item.rows[0], destinationSheetId)
+    if (sourceKey === destinationKey) continue
+    if (boqCategoryAssignments[sourceKey]) boqCategoryAssignments[destinationKey] = boqCategoryAssignments[sourceKey]
+    delete boqCategoryAssignments[sourceKey]
+  }
+  const nextProject = { ...project, unassignedItems: nextUnassignedItems, boqCategoryAssignments }
   const projectErrors = validateProject(nextProject, nextSheets)
   if (projectErrors.length) throw new Error(projectErrors[0])
 
-  return { sheets: nextSheets, unassignedItems: nextUnassignedItems, attachmentMoves, assignedCount: selectedItems.length }
+  return { sheets: nextSheets, unassignedItems: nextUnassignedItems, boqCategoryAssignments, attachmentMoves, assignedCount: selectedItems.length }
 }

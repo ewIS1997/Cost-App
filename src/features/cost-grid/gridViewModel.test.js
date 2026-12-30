@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { imageAttachmentsByCode, lastVisibleIndexByCode, rowLayoutSignatures, selectionSummary, visibleBoqGroups } from './gridViewModel.js'
+import { boqItemHeaders, imageAttachmentsByCode, lastVisibleIndexByCode, rowLayoutSignatures, selectionSummary, visibleBoqGroups } from './gridViewModel.js'
+import { writeReportDescription } from '../../domain/reportDescriptions.js'
+import { createProjectSummaryRows } from '../../domain/reportRows.js'
 
 test('visible groups split noncontiguous codes and galleries appear after the last visible row', () => {
   const rows = [
@@ -21,10 +23,61 @@ test('visible groups split noncontiguous codes and galleries appear after the la
     ['e', { tone: 'b', startsGroup: true }],
   ])
   assert.deepEqual([...rowLayoutSignatures(rows, true, last, images)], [
-    ['a', '["one","note\\ncontinued",0]'], ['b', '["two","",0]'], ['c', '["three","",2]'], ['d', '["","",0]'], ['e', '["four","",1]'],
+    ['a', '["one","note\\ncontinued",0,null]'], ['b', '["two","",0,null]'], ['c', '["three","",2,null]'], ['d', '["","",0,null]'], ['e', '["four","",1,null]'],
   ])
-  assert.equal(rowLayoutSignatures(rows, false, last, images).get('c'), '["three","",0]')
+  assert.equal(rowLayoutSignatures(rows, false, last, images).get('c'), '["three","",0,null]')
 })
+
+test('BOQ headers follow contiguous visible groups, resetting after unassigned rows', () => {
+  const rows = [
+    { id: 'a', boqCode: ' A ', boqQty: 2 },
+    { id: 'b', boqCode: 'A', boqQty: 4 },
+    { id: 'c', boqCode: 'B', boqQty: NaN },
+    { id: 'd', boqCode: 'A', boqQty: 3 },
+    { id: 'blank', boqCode: '' },
+    { id: 'e', boqCode: 'A', boqQty: 0 },
+    { id: 'hidden', boqCode: 'A', boqQty: 9 },
+  ]
+  const headers = boqItemHeaders(rows.slice(0, -1), { rows, reportDescriptions: { A: 'Legacy description' } })
+  assert.deepEqual([...headers.keys()], ['a', 'c', 'd', 'e'])
+  assert.deepEqual(headers.get('a'), { code: 'A', description: 'Legacy description', quantity: 9, unit: '', sourceItemId: null })
+  assert.equal(headers.get('c').quantity, null)
+  assert.equal(headers.has('blank'), false)
+  const last = lastVisibleIndexByCode(rows)
+  assert.notEqual(rowLayoutSignatures(rows, false, last, new Map()).get('a'), rowLayoutSignatures(rows, false, last, new Map(), headers).get('a'))
+})
+
+test('imported headers keep same-code items separate and support items without codes', () => {
+  const rows = [
+    { id: 'a', boqCode: 'A', sourceItemId: 'one', boqQty: -3 },
+    { id: 'b', boqCode: 'A', sourceItemId: 'two', boqQty: Infinity },
+    { id: 'c', boqCode: 'A', boqQty: 100 },
+    { id: 'd', boqCode: '', sourceItemId: 'blank', boqQty: 0 },
+    { id: 'hidden', boqCode: 'A', sourceItemId: 'one', boqQty: -1 },
+  ]
+  const headers = boqItemHeaders(rows.slice(0, -1), { rows, reportItemText: { one: { description: 'Imported', unit: 'm²' } }, reportDescriptions: { A: 'Legacy' } })
+  assert.deepEqual(headers.get('a'), { code: 'A', description: 'Imported', quantity: -1, unit: 'm²', sourceItemId: 'one' })
+  assert.equal(headers.get('b').description, '')
+  assert.equal(headers.get('b').quantity, null)
+  assert.equal(headers.get('c').description, 'Legacy')
+  assert.equal(headers.get('c').quantity, 100)
+  assert.equal(headers.get('d').quantity, 0)
+})
+
+for (const sourceItemId of [null, 'imported']) {
+  test(`BOQ headers and Reports share description writes and clearing (${sourceItemId ?? 'legacy'})`, () => {
+    const row = { id: 'row', boqCode: 'A', sourceItemId, resource: 'Work', boqQty: 1, cqbi: 1, cr: 1, rate: 1 }
+    const data = { rows: [row] }
+    const sheet = { id: 'sheet', name: 'Sheet', data }
+    for (const text of ['New text', 'Changed from Reports', '']) {
+      writeReportDescription(data, 'A', text, sourceItemId)
+      assert.equal(boqItemHeaders([row], data).get('row').description, text)
+      assert.equal(createProjectSummaryRows([sheet])[0].description, text)
+    }
+    if (sourceItemId) assert.equal(data.reportItemText[sourceItemId], undefined)
+    else assert.equal(data.reportDescriptions.A, undefined)
+  })
+}
 
 test('selection summaries distinguish row selections, blank values and projected numbers', () => {
   const columns = [{ key: 'resource' }, { key: 'cost' }, { key: 'boqQty' }]

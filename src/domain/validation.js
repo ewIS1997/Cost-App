@@ -12,6 +12,12 @@ import { RFI_IMAGE_MAX_BYTES, validateRfiDocument, validateRfiDocumentV1, valida
 import { validateDeletedProjectRevisionBackups } from './deletedRevisionBackup.js'
 import { validateScenarioCollection } from './resourceScenarios.js'
 import { validateScenarioDecisions } from './resourceScenarios.js'
+import { validateResourceCategories, validateResourceCategoryDefinitions } from './resourceCategories.js'
+import { validPricing } from './resourcePricing.js'
+import { validateCostSheetAdjustments } from './costSheet.js'
+import { validateBoqCategories } from './boqCategories.js'
+import { validateCostSheetPresentation } from './costSheetPresentation.js'
+import { isSheetTabColor } from './sheetTabColor.js'
 
 const own=(object,key)=>Object.prototype.hasOwnProperty.call(object,key)
 function numeric(value,label,errors,nullable=true) { if (nullable && value===null) return; if (typeof value!=='number' || !Number.isFinite(value) || Math.abs(value)>NUMERIC_ABSOLUTE_LIMIT) errors.push(`${label} must be ${nullable?'null or ':''}a finite number within ±${NUMERIC_ABSOLUTE_LIMIT}.`) }
@@ -42,6 +48,7 @@ export function validateRow(row, index=0, ids=new Set()) {
 export function validateWorksheet(data) {
   const errors=[]
   if (!data || typeof data!=='object') return ['Worksheet must be an object.']
+  if (data.tabColor !== undefined && data.tabColor !== null && !isSheetTabColor(data.tabColor)) errors.push('Worksheet tab color must be a six-digit hex color or null.')
    if (data.schemaVersion!==4) errors.push('Worksheet schemaVersion must be 4.')
     errors.push(...validateReportRemarks(data.reportRemarks))
     errors.push(...validateReportDescriptions(data.reportDescriptions))
@@ -78,6 +85,12 @@ export function validateProject(project,sheets) {
   if (project.pricingFactor !== undefined && (typeof project.pricingFactor !== 'number' || !Number.isFinite(project.pricingFactor) || project.pricingFactor <= 0 || project.pricingFactor > 1)) errors.push('Project pricingFactor must be finite and greater than 0 and at most 1.')
   if (project.costRevisionState !== undefined && !['draft', 'released'].includes(project.costRevisionState)) errors.push('Project costRevisionState must be draft or released.')
   if (project.latestCostRevisionNumber !== undefined && project.latestCostRevisionNumber !== null && (!Number.isInteger(project.latestCostRevisionNumber) || project.latestCostRevisionNumber < 0)) errors.push('Project latestCostRevisionNumber must be null or a nonnegative integer.')
+  errors.push(...validateResourceCategoryDefinitions(project.resourceCategoryDefinitions))
+  errors.push(...validateCostSheetAdjustments(project.costSheetAdjustments))
+  errors.push(...validateCostSheetPresentation(project.costSheetPresentation))
+  errors.push(...validateBoqCategories(project.boqCategoryDefinitions, project.boqCategoryAssignments))
+  if (Array.isArray(project.resourceCategoryDefinitions) || project.resourceCategoryDefinitions === undefined) errors.push(...validateResourceCategories(project.resourceCategories, project.resourceCategoryDefinitions))
+  if (!validPricing(project.resourcePricing)) errors.push('Invalid resource pricing factors or external resource assignments.')
   if (project.legacyBaselinePending !== undefined && typeof project.legacyBaselinePending !== 'boolean') errors.push('Project legacyBaselinePending must be boolean.')
   if (project.revisionFamilyId !== undefined && (typeof project.revisionFamilyId !== 'string' || !project.revisionFamilyId.trim())) errors.push('Project revisionFamilyId must be a non-empty string.')
   if (project.projectRevisionNumber !== undefined && (!Number.isInteger(project.projectRevisionNumber) || project.projectRevisionNumber < 0)) errors.push('Project projectRevisionNumber must be a nonnegative integer.')
@@ -102,11 +115,12 @@ export function validateProject(project,sheets) {
         if (typeof item.boqCode!=='string'||item.boqCode!==normalizeBoqCode(item.boqCode)||item.boqCode.length>BOQ_CODE_LIMIT) errors.push(`${label} BQ code is invalid.`)
         if (typeof item.description!=='string'||item.description.length>DESCRIPTION_LIMIT) errors.push(`${label} description is invalid.`)
         if (typeof item.remark!=='string'||item.remark.length>REMARK_LIMIT) errors.push(`${label} remark is invalid.`)
+        if (item.boqUnit !== undefined && (!item.sourceItemId || typeof item.boqUnit !== 'string' || item.boqUnit.length > UNIT_LIMIT)) errors.push(`${label} BOQ unit is invalid.`)
         if (!Array.isArray(item.rows)||item.rows.length<1||item.rows.length>ROW_LIMIT) errors.push(`${label} must contain 1–${ROW_LIMIT} resource rows.`)
         if (item.sourceItemId !== undefined && (typeof item.sourceItemId !== 'string' || !item.sourceItemId.trim() || item.sourceItemId.length > 160)) errors.push(`${label} sourceItemId is invalid.`)
         else if (item.sourceItemId !== undefined && item.rows?.some((row) => row.sourceItemId !== item.sourceItemId)) errors.push(`${label} resource rows must share the item's sourceItemId.`)
         else if (item.sourceItemId === undefined && item.rows?.some((row) => row.sourceItemId !== undefined)) errors.push(`${label} imported resource rows require a matching item sourceItemId.`)
-        if (Object.keys(item).some((key)=>!['id','boqCode','description','remark','rows','attachmentSheetId','attachmentCode','sourceItemId'].includes(key))) errors.push(`${label} contains an unsupported field.`)
+        if (Object.keys(item).some((key)=>!['id','boqCode','description','remark','rows','attachmentSheetId','attachmentCode','sourceItemId','boqUnit'].includes(key))) errors.push(`${label} contains an unsupported field.`)
         if (Array.isArray(item.rows)) { const rowIds=new Set(); item.rows.forEach((row,rowIndex)=>{ errors.push(...validateRow(row,rowIndex,rowIds).map((error)=>`${label} resource row ${rowIndex+1}: ${error.replace(/^Row \d+:\s*/, '')}`)); if (row && normalizeBoqCode(row.boqCode)!==item.boqCode) errors.push(`${label} resource row ${rowIndex+1} must use its item's BQ code.`) }) }
         if (item.attachmentSheetId!==null&&item.attachmentSheetId!==undefined&&(!Array.isArray(sheets)||!sheets.some((sheet)=>sheet.id===item.attachmentSheetId))) errors.push(`${label} attachment worksheet is invalid.`)
         if (typeof item.attachmentCode!=='string'||item.attachmentCode!==normalizeBoqCode(item.attachmentCode)) errors.push(`${label} attachment code is invalid.`)
@@ -121,7 +135,11 @@ export function validateProject(project,sheets) {
   }
   return errors
 }
-export function validateSettings(settings) { return settings?.id==='app'&&settings.schemaVersion===3&&['system','light','dark','warm','neon'].includes(settings.theme)&&['small','default','large'].includes(settings.fontSize)&&APP_FONT_FAMILIES.includes(settings.fontFamily)&&['compact','comfortable'].includes(settings.density)&&Number.isInteger(settings.quantityDecimals)&&settings.quantityDecimals>=0&&settings.quantityDecimals<=6&&Number.isInteger(settings.costDecimals)&&settings.costDecimals>=0&&settings.costDecimals<=6&&typeof settings.useGrouping==='boolean'&&typeof settings.currencyLabel==='string'&&settings.currencyLabel.length<=12&&typeof settings.defaultDarkMode==='boolean'&&typeof settings.defaultRemarkVisible==='boolean'&&typeof settings.storageNoticeDismissed==='boolean' ? [] : ['Application settings have an invalid schema or field value.'] }
+export function validateSettings(settings) {
+  const logo = settings?.companyLogo
+  if (logo != null && (typeof logo !== 'string' || logo.length > 1_000_000 || !/^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+={0,2}$/.test(logo))) return ['Invalid company logo.']
+  return settings?.id==='app'&&settings.schemaVersion===3&&['system','light','dark','warm','neon'].includes(settings.theme)&&['small','default','large'].includes(settings.fontSize)&&APP_FONT_FAMILIES.includes(settings.fontFamily)&&['compact','comfortable'].includes(settings.density)&&Number.isInteger(settings.quantityDecimals)&&settings.quantityDecimals>=0&&settings.quantityDecimals<=6&&Number.isInteger(settings.costDecimals)&&settings.costDecimals>=0&&settings.costDecimals<=6&&typeof settings.useGrouping==='boolean'&&typeof settings.currencyLabel==='string'&&settings.currencyLabel.length<=12&&typeof settings.defaultDarkMode==='boolean'&&typeof settings.defaultRemarkVisible==='boolean'&&typeof settings.storageNoticeDismissed==='boolean' ? [] : ['Application settings have an invalid schema or field value.']
+}
 export function validateAssemblies(assemblies, projectId) {
   if (!Array.isArray(assemblies)) return ['Assemblies must be an array.']
   const errors=[]; const ids=new Set(); const names=new Set()

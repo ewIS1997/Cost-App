@@ -1,7 +1,8 @@
-import { DESCRIPTION_LIMIT, REMARK_LIMIT } from './constants.js'
+import { DESCRIPTION_LIMIT, REMARK_LIMIT, UNIT_LIMIT } from './constants.js'
 import { normalizeReportDescription } from './reportDescriptions.js'
 import { normalizeReportRemark } from './reportRemarks.js'
 import { isPopulatedProjectRow } from './projectSummary.js'
+import { hasImportedItemText } from './importedItemTextContent.js'
 
 export function validateReportItemText(value) {
   if (value === undefined) return []
@@ -9,7 +10,7 @@ export function validateReportItemText(value) {
   const errors = []
   for (const [id, text] of Object.entries(value)) {
     if (!id.trim() || id.length > 160) errors.push('Report item text keys must be nonempty imported IDs of at most 160 characters.')
-    if (!text || typeof text !== 'object' || Array.isArray(text) || Object.keys(text).some((key) => !['description', 'remark'].includes(key)) || typeof text.description !== 'string' || text.description.length > DESCRIPTION_LIMIT || typeof text.remark !== 'string' || text.remark.length > REMARK_LIMIT) errors.push(`Report item text for ${id} has an invalid shape or value.`)
+    if (!text || typeof text !== 'object' || Array.isArray(text) || Object.keys(text).some((key) => !['description', 'remark', 'unit'].includes(key)) || typeof text.description !== 'string' || text.description.length > DESCRIPTION_LIMIT || typeof text.remark !== 'string' || text.remark.length > REMARK_LIMIT || (Object.hasOwn(text, 'unit') && (typeof text.unit !== 'string' || text.unit.length > UNIT_LIMIT))) errors.push(`Report item text for ${id} has an invalid shape or value.`)
   }
   return errors
 }
@@ -30,7 +31,7 @@ export function writeImportedItemText(draft, sourceItemId, key, value) {
   if (text.length > limit) throw new Error(`${key === 'description' ? 'Description' : 'Remark'} must be ${limit} characters or fewer.`)
   draft.reportItemText ??= {}
   const next = { ...(draft.reportItemText[sourceItemId] ?? { description: '', remark: '' }), [key]: text }
-  if (!next.description && !next.remark) delete draft.reportItemText[sourceItemId]
+  if (!hasImportedItemText(next)) delete draft.reportItemText[sourceItemId]
   else draft.reportItemText[sourceItemId] = next
   return text
 }

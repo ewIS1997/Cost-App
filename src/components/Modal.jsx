@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 
-export function Modal({ title, children, onClose, size, initialFocusRef }) {
+export function Modal({ title, children, onClose, size, initialFocusRef, className = '', portalTarget }) {
   const dialogRef = useRef(null)
   const restoreRef = useRef(null)
   const onCloseRef = useRef(onClose)
@@ -27,12 +27,12 @@ export function Modal({ title, children, onClose, size, initialFocusRef }) {
     }
   }, [initialFocusRef])
   return createPortal(<div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCloseRef.current() }}>
-     <section className={`modal${size ? ` modal-${size}` : ''}`} ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="modal-title">
+     <section className={`modal${size ? ` modal-${size}` : ''} ${className}`} ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="modal-title">
        <header><h2 id="modal-title">{title}</h2><button type="button" onClick={onClose} aria-label="Close dialog">×</button></header>{children}
     </section>
-  </div>, document.body)
+  </div>, portalTarget ?? document.body)
 }
 
-export function ConfirmDialog({ title, children, confirmLabel = 'Confirm', danger = false, onConfirm, onClose }) {
-  return <Modal title={title} onClose={onClose}><div className="modal-body">{children}</div><footer className="modal-actions"><button className="secondary-button" type="button" onClick={onClose}>Cancel</button><button className={danger ? 'danger-button' : 'primary-button'} type="button" onClick={onConfirm}>{confirmLabel}</button></footer></Modal>
+export function ConfirmDialog({ title, children, confirmLabel = 'Confirm', danger = false, busy = false, onConfirm, onClose }) {
+  return <Modal title={title} onClose={onClose}><div className="modal-body">{children}</div><footer className="modal-actions"><button className="secondary-button" type="button" disabled={busy} onClick={onClose}>Cancel</button><button className={danger ? 'danger-button' : 'primary-button'} type="button" disabled={busy} onClick={onConfirm}>{confirmLabel}</button></footer></Modal>
 }

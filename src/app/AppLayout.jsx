@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { calculateProjectPricing } from '../domain/resourcePricing.js'
+import { PricingContext, moneyText } from '../features/pricing/pricingContext.js'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { readSettings, writeSettings } from '../database/repositories.js'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
@@ -14,8 +16,9 @@ const links = [
 export function AppLayout({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { project, saveStatus, retryFailedSaves } = useWorkspaceStore()
-  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|upload-boq|original-boq|resources|summary|reports|rfi|revisions)$/.test(location.pathname)
+  const { project, sheets, saveStatus, retryFailedSaves } = useWorkspaceStore()
+  const pricing = useMemo(() => project && calculateProjectPricing(project, sheets), [project, sheets])
+  const projectRouteActive = /^\/projects\/[^/]+\/(?:cost-load|upload-boq|original-boq|resources|cost-sheet|summary|reports|rfi|revisions)$/.test(location.pathname)
   const routeProjectSegment = projectRouteActive ? location.pathname.split('/')[2] : null
   const workspaceMatchesRoute = Boolean(project && (routeProjectSegment === project.id || routeProjectSegment === getProjectRouteSlug(project)))
   const preferences=useUiStore((state)=>state.preferences)
@@ -85,7 +88,7 @@ export function AppLayout({ children }) {
         {projectRouteActive && project && <nav aria-label="Project pages" className="top-nav project-nav">
           <NavLink to={projectRoutePath(project, 'cost-load')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Load</NavLink>
           <NavLink to={projectRoutePath(project, 'resources')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Resources</NavLink>
-          <NavLink to={projectRoutePath(project, 'summary')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Summary</NavLink>
+          <NavLink to={projectRoutePath(project, 'cost-sheet')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Cost Sheet</NavLink>
           <NavLink to={projectRoutePath(project, 'reports')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Reports</NavLink>
           <NavLink to={projectRoutePath(project, 'rfi')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>RFIs</NavLink>
           <NavLink to={projectRoutePath(project, 'revisions')} className={({ isActive }) => isActive ? 'top-nav-link active' : 'top-nav-link'}>Revisions</NavLink>
@@ -94,9 +97,12 @@ export function AppLayout({ children }) {
         <span className="topbar-label">{workspaceMatchesRoute ? project.name : 'PROJECT WORKSPACE'}</span>
         {projectRouteActive && workspaceMatchesRoute && <span className="current-revision-indicator" role="status">Current Revision: Rev. {project.projectRevisionNumber ?? 0}</span>}
         <span className={`connection-state${saveStatus === 'Save failed' ? ' is-error' : ''}`} role="status" aria-live="polite"><i /> {project ? saveStatus : 'Local workspace'}{project&&saveStatus==='Save failed'&&<button type="button" onClick={()=>retryFailedSaves().catch((error)=>notify(`Retry failed: ${error.message}`,'error'))}>Retry</button>}</span>
+        {workspaceMatchesRoute && <div className="project-price" title={pricing.issues.join(' · ')}>
+          TOTAL PROJECT PRICE<strong aria-live="polite">{moneyText(pricing.total)}</strong>
+        </div>}
       </header>
       <main className="main-area" id="main-content" tabIndex={-1}>
-        <section className="page-content">{children}</section>
+        <section className="page-content"><PricingContext.Provider value={pricing}>{children}</PricingContext.Provider></section>
         {settings && !settings.storageNoticeDismissed && <aside className="storage-notice" role="status"><span>Projects are stored in this browser, not in this HTML file. Keep JSON backups for important estimates.</span><button type="button" onClick={dismissStorageNotice}>Dismiss</button></aside>}
       </main>
     </div>

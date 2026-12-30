@@ -156,7 +156,8 @@ export function BoqPricedExportDialog({ projectId, sheetId, onClose }) {
 
         <details className="priced-boq-pricing-details">
           <summary>Pricing details</summary>
-          <p><strong>Pricing Factor:</strong> {pricing.pricingFactor.toFixed(2)}</p>
+          <p>Selling rates use Resources Pricing Factors, including separate External Works margins.</p>
+          <p>When resource rows for an item have different BOQ quantities, Unit Cost is calculated as the sum of the resource row total costs divided by the largest resource BOQ quantity. The exported Amount uses the original BOQ quantity.</p>
           <p>{pricing.roundingPolicy}</p>
         </details>
 

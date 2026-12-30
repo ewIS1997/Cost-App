@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import { applyArchiveTargetIssues, buildBoqPricedWorkbook, haveSameBlobBytes, inspectBoqPricedExport, pricedBoqFilename } from './boqPricedExport.js'
 import { buildBoqImportPlan } from './boqImportPlan.js'
+import { planBoqPricing } from './boqPricing.js'
 import { createSheetRecord } from '../../domain/normalization.js'
 import { preflightXlsxArchive, readXlsxEntry } from './xlsxArchivePreflight.js'
 import { inspectWorksheetTargetCompatibility, patchWorksheetXml } from './xlsxPricedArchive.js'
@@ -54,6 +55,36 @@ test('safe export uses source identities, mapped cells, preserves other values a
   assert.equal(sheet.getCell('A2').font.bold, true)
   assert.deepEqual(output.worksheets.map((item) => item.name), ['BOQ', 'Notes'])
   assert.equal(output.getWorksheet('Notes').getCell('A1').value, 'Keep this sheet')
+})
+
+test('exports price calculated from differing resource quantities into the original BOQ row', async () => {
+  const { blob } = await fixture()
+  const originalBytes = await blob.arrayBuffer()
+  const sourceRows = [
+    { sourceItemId: 'one', boqCode: '0012', boqQty: 5, cqbi: 1, cr: 1, rate: 10, override: null },
+    { sourceItemId: 'one', boqCode: '0012', boqQty: 8, cqbi: 1, cr: 1, rate: 20, override: null },
+  ]
+  const calculated = planBoqPricing({
+    project: { pricingFactor: 0.5 },
+    sheets: [{ id: 'sheet', data: { rows: sourceRows } }],
+    metadata: { ...metadata, references: [metadata.references[0]] },
+  })
+  assert.equal(calculated.items[0].status, 'priced')
+  assert.equal(calculated.items[0].finalUnitCost, 26.25)
+  assert.equal(calculated.items[0].sellingUnitPrice, 52.5)
+  assert.equal(calculated.items[0].sellingTotalAmount, 262.5)
+
+  const result = await buildBoqPricedWorkbook(blob, { ...metadata, references: [metadata.references[0]] }, calculated)
+  const output = new ExcelJS.Workbook()
+  await output.xlsx.load(result.buffer)
+  const sheet = output.getWorksheet('BOQ')
+  assert.equal(result.exportPlan.readyCount, 1)
+  assert.equal(sheet.getCell('E2').value, 52.5)
+  assert.equal(sheet.getCell('F2').value, 262.5)
+  assert.equal(sheet.getCell('C2').value, 5)
+  assert.equal(sheet.getCell('E3').value, 20)
+  assert.equal(sheet.getCell('F3').value, 40)
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), new Uint8Array(originalBytes))
 })
 
 test('original workbook comparison checks Blob bytes and size', async () => {

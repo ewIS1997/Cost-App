@@ -10,14 +10,14 @@ import { NewProjectPage } from '../pages/NewProjectPage.jsx'
 import { ProjectsPage } from '../pages/ProjectsPage.jsx'
 import { ReportsPage } from '../pages/ReportsPage.jsx'
 import { SettingsPage } from '../pages/SettingsPage.jsx'
-import { SummaryPage } from '../pages/SummaryPage.jsx'
 import { ResourcesPage } from '../pages/ResourcesPage.jsx'
 import { RfiPage } from '../pages/RfiPage.jsx'
 import { UploadBoqPage } from '../pages/UploadBoqPage.jsx'
 import { OriginalBoqPage } from '../pages/OriginalBoqPage.jsx'
 import { RevisionCenterPage } from '../pages/RevisionCenterPage.jsx'
+import { CostSheetPage } from '../pages/CostSheetPage.jsx'
 import { listAllProjectsWithSheetCounts, selectProjectRevision } from '../database/repositories.js'
-import { canonicalProjectRoutePath, findProjectByRouteSegment } from '../domain/projectRoutes.js'
+import { canonicalProjectRoutePath, findProjectByRouteSegment, shouldStartProjectCostRevision } from '../domain/projectRoutes.js'
 import { ensureLegacyCostBaseline } from '../features/cost-revisions/prepareCostRelease.js'
 import { startCostRevision } from '../database/costRevisionRepository.js'
 
@@ -33,7 +33,8 @@ export function App() {
           <Route path="/projects/:projectRoute/upload-boq" element={<ProjectRoute section="upload-boq"><UploadBoqPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/original-boq" element={<ProjectRoute section="original-boq"><OriginalBoqPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/resources" element={<ProjectRoute section="resources"><ResourcesPage /></ProjectRoute>} />
-          <Route path="/projects/:projectRoute/summary" element={<ProjectRoute section="summary"><SummaryPage /></ProjectRoute>} />
+          <Route path="/projects/:projectRoute/cost-sheet" element={<ProjectRoute section="cost-sheet"><CostSheetPage /></ProjectRoute>} />
+          <Route path="/projects/:projectRoute/summary" element={<Navigate to="../cost-load" relative="path" replace />} />
           <Route path="/projects/:projectRoute/reports" element={<ProjectRoute section="reports"><ReportsPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/rfi" element={<ProjectRoute section="rfi"><RfiPage /></ProjectRoute>} />
           <Route path="/projects/:projectRoute/revisions" element={<ProjectRoute section="revisions"><RevisionCenterPage /></ProjectRoute>} />
@@ -64,7 +65,7 @@ function ProjectRoute({ children, section }) {
         await selectProjectRevision(project.revisionFamilyId ?? project.id, project.id)
         if (cancelled) return
         let transitioned = false
-        if (section !== 'revisions' && project.costRevisionState === 'released') {
+        if (shouldStartProjectCostRevision(section, project.costRevisionState)) {
           await startCostRevision(project.id)
           transitioned = true
         }

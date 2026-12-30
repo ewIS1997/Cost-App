@@ -1,5 +1,6 @@
 import Dexie from 'dexie'
 import { database } from './database.js'
+import { remapBoqCategoryAssignments } from '../domain/boqCategories.js'
 import { createId } from '../domain/normalization.js'
 import { createCostSnapshot, createRevisionRecord, getRevisionedProjectData, normalizeReleaseNote, restoreProjectFromCostSnapshot } from '../domain/costRevisions.js'
 import { validateProject, validateWorksheet, validateAssemblies, validateSheetOwnedBoqMetadata } from '../domain/validation.js'
@@ -159,7 +160,7 @@ export async function materializeReleasedRevision(revisionId) {
     ...sourceProject, ...(snapshot.project ?? {}), id: projectId, name: baseName, revisionFamilyId: familyId,
     projectRevisionNumber: familyNumber, sourceProjectId: sourceProject.id, sourceReleaseId: revision.id,
     costRevisionState: 'draft', latestCostRevisionNumber: null, legacyBaselinePending: false,
-    unassignedItems, activeSheetId: sheetIds.get(snapshot.project?.activeSheetId) ?? clonedSheets[0]?.id,
+    unassignedItems, boqCategoryAssignments: remapBoqCategoryAssignments(snapshot.project?.boqCategoryAssignments, { sheetIds, sourceIds: sourceIdMap, unassignedIds: itemIds }), activeSheetId: sheetIds.get(snapshot.project?.activeSheetId) ?? clonedSheets[0]?.id,
     routeSlug: createUniqueProjectRouteSlug(baseName, allProjects), routeAliases: [], createdAt: timestamp, updatedAt: timestamp,
   }
   const errors = [...validateProject(project, clonedSheets), ...clonedSheets.flatMap((sheet) => validateWorksheet(sheet.data)), ...validateAssemblies(assemblies, projectId), ...validateSheetOwnedBoqMetadata(workbookAssets.map(({ metadata }) => metadata), [project], clonedSheets, new Set(clonedSheets.map((sheet) => sheet.id)))]

@@ -26,11 +26,12 @@ test('creates both complete project report worksheets with numeric values and un
   assert.equal(detail.rowCount, 3)
   assert.equal(detail.getRow(2).getCell(1).value, 'Basement')
   assert.equal(detail.getRow(2).getCell(8).value, 10)
-  assert.equal(detail.getRow(2).getCell(12).value, 20)
+  assert.equal(detail.getRow(2).getCell(10).value, 20)
+  assert.deepEqual(detail.getRow(1).values.slice(1), ['Sheet', 'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'BOQ Qty', 'Total Cost', 'Remark'])
   assert.equal(detail.getRow(3).getCell(1).value, 'Items needing a sheet')
   assert.equal(detail.getRow(3).getCell(2).value, 'U-1')
   assert.equal(detail.getRow(3).getCell(8).value, 4)
-  assert.equal(detail.getRow(3).getCell(12).value, 8)
+  assert.equal(detail.getRow(3).getCell(10).value, 8)
 
   const buffer = await workbook.xlsx.writeBuffer()
   const reopened = new ExcelJS.Workbook()
@@ -69,4 +70,37 @@ test('fails clearly when an included attachment has no image blob', async () => 
 test('sanitizes project names for download filenames', () => {
   assert.equal(safeReportFilePart(' Project/One. '), 'Project-One')
   assert.equal(safeReportFilePart('...'), 'Project')
+})
+
+test('workbook excludes unnamed costs and details but retains unnamed-only BOQ metadata', async () => {
+  const sheets = [makeSheet('s1', 'First', [
+    makeRow('named', 'A', { cr: 1, rate: 100, boqQty: 2 }),
+    makeRow('blank', 'A', { resource: '', cr: 1, rate: 50, boqQty: 10 }),
+    makeRow('empty-item', 'EMPTY', { resource: '  ', override: 25, boqQty: 2 }),
+  ])]
+  sheets[0].data.reportDescriptions = { EMPTY: 'Keep empty BOQ' }
+  const unassignedItems = [{ id: 'u1', boqCode: 'U', rows: [
+    makeRow('u-named', 'U', { override: 20, boqQty: 2 }),
+    makeRow('u-blank', 'U', { resource: null, override: 10, boqQty: 2 }),
+  ] }]
+  const workbook = await createReportWorkbook({ projectName: 'Project', sheets, unassignedItems }, ExcelJS)
+  const summary = workbook.getWorksheet('Project Summary')
+  const detail = workbook.getWorksheet('Resource Detail')
+  assert.equal(summary.getRow(2).getCell(4).value, 10)
+  assert.equal(summary.getRow(2).getCell(6).value, 20)
+  assert.equal(summary.getRow(2).getCell(7).value, 200)
+  assert.ok(Math.abs(summary.getRow(2).getCell(8).value - 200 / 240) < 1e-12)
+  assert.equal(summary.getRow(3).getCell(2).value, 'EMPTY')
+  assert.equal(summary.getRow(3).getCell(3).value, 'Keep empty BOQ')
+  assert.equal(summary.getRow(3).getCell(6).value, 0)
+  assert.equal(summary.getRow(3).getCell(7).value, 0)
+  assert.equal(summary.getRow(4).getCell(7).value, 40)
+  assert.equal(summary.getRow(5).getCell(3).value, 'Full project total')
+  assert.equal(summary.getRow(5).getCell(7).value, 240)
+  assert.equal(detail.rowCount, 3)
+  assert.deepEqual([detail.getRow(2).getCell(10).value, detail.getRow(3).getCell(10).value], [200, 40])
+  const reopened = new ExcelJS.Workbook()
+  await reopened.xlsx.load(await workbook.xlsx.writeBuffer())
+  assert.equal(reopened.getWorksheet('Project Summary').getRow(5).getCell(7).value, 240)
+  assert.equal(reopened.getWorksheet('Resource Detail').rowCount, 3)
 })

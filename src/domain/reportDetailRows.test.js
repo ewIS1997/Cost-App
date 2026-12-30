@@ -26,3 +26,14 @@ test('honors all, unassigned, and individual worksheet scopes', () => {
   assert.deepEqual(createReportDetailRows(sheets, unassigned, 'unassigned').map(({ id }) => id), ['unassigned:u1:c'])
   assert.deepEqual(createReportDetailRows(sheets, unassigned, 's2').map(({ id }) => id), ['sheet:s2:b'])
 })
+
+test('excludes unnamed detail in every scope without dropping named incomplete rows or mutating data', () => {
+  const sheets = [sheet('s1', 'First', [row('a', 'a'), row('blank', 'a', { resource: '' }), row('incomplete', 'a', { rate: null })])]
+  const unassigned = [{ id: 'u1', boqCode: 'u', rows: [row('u', ''), row('spaces', '', { resource: '\t ' })] }]
+  const before = structuredClone({ sheets, unassigned })
+  assert.deepEqual(createReportDetailRows(sheets, unassigned).map(({ id }) => id), ['sheet:s1:a', 'sheet:s1:incomplete', 'unassigned:u1:u'])
+  assert.deepEqual(createReportDetailRows(sheets, unassigned, 's1').map(({ id }) => id), ['sheet:s1:a', 'sheet:s1:incomplete'])
+  assert.deepEqual(createReportDetailRows(sheets, unassigned, 'unassigned').map(({ id }) => id), ['unassigned:u1:u'])
+  assert.equal(createReportDetailRows(sheets)[1].derived.totalCost, null)
+  assert.deepEqual({ sheets, unassigned }, before)
+})

@@ -1,10 +1,11 @@
 import { normalizeBoqCode } from '../../domain/normalization.js'
-import { summarizeProject } from '../../domain/projectSummary.js'
+import { summarizeReportProject } from '../../domain/reportSummary.js'
 import { createReportDetailRows } from '../../domain/reportDetailRows.js'
 import { createProjectSummaryRows } from '../../domain/reportRows.js'
+import { boqCategoryLabel, boqSummaryItemKey } from '../../domain/boqCategories.js'
 
-const SUMMARY_HEADERS = ['Sheet Number', 'BOQ Code', 'Description', 'BOQ Qty', 'Unit', 'Unit Cost', 'Total Cost', '% of Project', 'Remark']
-const DETAIL_HEADERS = ['Sheet', 'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'Override', 'Used Cost', 'BOQ Qty', 'Total Cost', 'Remark']
+const SUMMARY_HEADERS = ['Sheet Number', 'BOQ Code', 'Description', 'BOQ Qty', 'Unit', 'Unit Cost', 'Total Cost', '% of Project', 'Remark', 'Category']
+const DETAIL_HEADERS = ['Sheet', 'BOQ Code', 'Resource', 'CQBI', 'Unit', 'CR', 'Rate', 'Cost', 'BOQ Qty', 'Total Cost', 'Remark']
 const HEADER_COLOR = 'FF17324D'
 const HEADER_FONT = { name: 'Aptos', size: 10, bold: true, color: { argb: 'FFFFFFFF' } }
 const NUMBER_FORMAT = '#,##0.########;[Red]-#,##0.########;0'
@@ -95,7 +96,7 @@ export function safeReportFilePart(value) {
   return clean || 'Project'
 }
 
-export async function createReportWorkbook({ projectName, sheets = [], unassignedItems = [], attachments = [], includeImages = false }, ExcelJSModule) {
+export async function createReportWorkbook({ projectName, project, sheets = [], unassignedItems = [], attachments = [], includeImages = false }, ExcelJSModule) {
   const imported = ExcelJSModule ?? await import('exceljs')
   const ExcelJS = imported.default ?? imported
   const workbook = new ExcelJS.Workbook()
@@ -115,19 +116,20 @@ export async function createReportWorkbook({ projectName, sheets = [], unassigne
     row.totalCost ?? null,
     row.percentage === null ? null : row.percentage / 100,
     row.remark ?? '',
+    boqCategoryLabel(project, boqSummaryItemKey(row)),
   ])
-  const summaryWorksheet = addStyledTable(workbook, 'Project Summary', SUMMARY_HEADERS, summaryData, [28, 20, 44, 14, 12, 16, 16, 16, 40], [4], [6, 7])
+  const summaryWorksheet = addStyledTable(workbook, 'Project Summary', SUMMARY_HEADERS, summaryData, [28, 20, 44, 14, 12, 16, 16, 16, 40, 24], [4], [6, 7])
   summaryWorksheet.getColumn(8).numFmt = '0.00%'
-  const totalRow = summaryWorksheet.addRow(['', '', 'Full project total', '', '', '', summarizeProject(sheets, unassignedItems).total, '', ''])
+  const totalRow = summaryWorksheet.addRow(['', '', 'Full project total', '', '', '', summarizeReportProject(sheets, unassignedItems).total, '', '', ''])
   totalRow.font = { bold: true }
   totalRow.getCell(7).numFmt = MONEY_FORMAT
 
   const detailRows = createReportDetailRows(sheets, unassignedItems)
   const detailData = detailRows.map(({ sheet, boqCode, row, derived }) => {
     return [sheet, normalizeBoqCode(boqCode), row.resource ?? '', row.cqbi ?? null, row.unit ?? '', row.cr ?? null, row.rate ?? null,
-      derived.cost ?? null, row.override ?? null, derived.usedCost ?? null, row.boqQty ?? null, derived.totalCost ?? null, row.remark ?? '']
+      derived.cost ?? null, row.boqQty ?? null, derived.totalCost ?? null, row.remark ?? '']
   })
-  addStyledTable(workbook, 'Resource Detail', DETAIL_HEADERS, detailData, [28, 20, 40, 14, 12, 14, 16, 16, 16, 16, 14, 16, 40], [4, 6, 11], [7, 8, 9, 10, 12])
+  addStyledTable(workbook, 'Resource Detail', DETAIL_HEADERS, detailData, [28, 20, 40, 14, 12, 14, 16, 16, 14, 16, 40], [4, 6, 9], [7, 8, 10])
 
   if (includeImages) await addReportImages(workbook, attachments, summaryRows)
   return workbook

@@ -1,0 +1,20 @@
+.worksheet-scope, .scope-actions, .scope-menu label, .scope-picker > button, .scope-chip {
+  display: flex; align-items: center; gap: 8px;
+}
+.worksheet-scope { flex-wrap: wrap; font-size: 13px; }
+.worksheet-scope.is-preview { background: var(--derived); color: var(--ink); padding: 10px; border-radius: 8px; }
+.worksheet-scope small { flex-basis: 100%; font-size: 12px; }
+.scope-picker { position: relative; max-width: 100%; }
+.scope-menu {
+  position: absolute; top: calc(100% + 5px); left: 0; z-index: 60; width: min(350px, 78vw);
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 28px #172f4826; padding: 12px;
+}
+.scope-menu input[type=search] { width: 100%; padding: 8px; border: 1px solid #cbd9e5; border-radius: 5px; }
+.scope-menu label { cursor: pointer; padding: 8px 4px; overflow-wrap: anywhere; }
+.scope-menu label:hover { background: var(--derived); }
+.scope-options { max-height: min(35vh, 280px); overflow: auto; border-block: 1px solid #dbe4ec; }
+.scope-actions { margin-top: 10px; }
+.scope-actions span { margin-right: auto; }
+.scope-chip { color: inherit; background: var(--surface); border: 1px solid var(--line); padding: 4px 9px; border-radius: 16px; cursor: pointer; }
+@media print { .worksheet-scope button, .scope-menu { display: none; } .worksheet-scope .scope-chip { display: inline; } .scope-chip svg { display: none; } }

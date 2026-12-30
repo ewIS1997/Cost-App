@@ -82,6 +82,9 @@ test('plan retains duplicate identities, exact quantities, text IDs, and skipped
   assert.equal(plan.rows[1].boqQty, 1.23456)
   assert.equal(plan.rows[2].boqQty, 2)
   assert.equal(plan.rows[0].rate, null)
+  assert.equal(plan.rows[0].unit, 'm')
+  assert.equal(plan.reportItemText[plan.rows[0].sourceItemId].unit, 'm')
+  assert.equal(plan.reportItemText[plan.rows[1].sourceItemId].unit, 'ea')
   assert.equal(plan.rows[0].override, null)
   assert.equal(plan.rows[0].resource, '')
   assert.equal(plan.reportItemText[plan.rows[1].sourceItemId].remark, 'A')
@@ -113,6 +116,20 @@ test('non-replacement import plan retains unit-only rows while replacement inten
   const replacePlan = buildBoqImportPlan({ ...args, replace: true })
   assert.equal(replacePlan.candidateSheet.data.rows.length, 1)
   assert.equal(replacePlan.candidateSheet.data.rows[0].boqCode, 'NEW-ITEM')
+})
+
+test('explicit later-column Unit mapping is stored on the imported item; unmapped Unit stays empty', () => {
+  const workbook = new ExcelJS.Workbook()
+  const sheet = workbook.addWorksheet('BOQ')
+  sheet.getCell('A2').value = 'CODE'
+  sheet.getCell('B2').value = 3
+  sheet.getCell('AA2').value = { richText: [{ text: 'm' }, { text: '³' }] }
+  const args = { workbook, worksheetIndex: 0, firstRow: 2, lastRow: 2, targetSheet: createSheetRecord('p', 'Sheet 1', 0) }
+  const mapped = buildBoqImportPlan({ ...args, columns: { boqCode: 'A', boqQty: 'B', unit: 'AA' } })
+  assert.equal(mapped.rows[0].unit, 'm³')
+  assert.equal(mapped.candidateSheet.data.reportItemText[mapped.rows[0].sourceItemId].unit, 'm³')
+  const unmapped = buildBoqImportPlan({ ...args, columns: { boqCode: 'A', boqQty: 'B' } })
+  assert.equal(unmapped.candidateSheet.data.reportItemText[unmapped.rows[0].sourceItemId].unit, '')
 })
 
 test('optional text limit and ambiguous numeric code block the whole batch', () => {

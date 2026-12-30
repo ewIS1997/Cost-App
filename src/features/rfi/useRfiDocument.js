@@ -17,6 +17,7 @@ export function useRfiDocument(projectId) {
   const [duplicating, setDuplicating] = useState(false)
   const documentRef = useRef(null)
   const persistedDocumentRef = useRef(null)
+  const learningBaselineRef = useRef(null)
   const baseRevisionRef = useRef(0)
   const sequenceRef = useRef(0)
   const persistedSequenceRef = useRef(0)
@@ -38,13 +39,14 @@ export function useRfiDocument(projectId) {
       if (!active) return
       documentRef.current = loaded; baseRevisionRef.current = loaded.revision
       persistedDocumentRef.current = loaded
+      learningBaselineRef.current = loaded
       sequenceRef.current = 0; persistedSequenceRef.current = 0
       setDocument(loaded); setStatus('Saved'); setError(''); setLoadedProjectId(projectId)
     }).catch((reason) => { if (active) { documentRef.current = null; setDocument(null); setError(reason.message); setStatus('Save failed'); setLoadedProjectId(projectId) } })
     return () => { active = false; clearTimeout(timerRef.current) }
   }, [projectId])
 
-  const persist = useCallback(() => {
+  const persist = useCallback((learn = true) => {
     clearTimeout(timerRef.current)
     if (!documentRef.current || conflictRef.current) return queueRef.current
     setStatus('Saving'); setError('')
@@ -56,29 +58,35 @@ export function useRfiDocument(projectId) {
       snapshot.revision = baseRevisionRef.current
       const newBlobs = [...pendingBlobsRef.current.values()]
       const removedImageIds = [...removedImagesRef.current]
-      const prior = persistedDocumentRef.current
+      // Autosave protects the draft after short typing pauses. Only a flush
+      // (blur, explicit save or navigation) teaches the completed cell text.
+      const alreadySaved = persistedSequenceRef.current === sequence && !newBlobs.length && !removedImageIds.length
+      const prior = learningBaselineRef.current
       const learningEvents = []
-      const priorRows = getAllRfiRows(prior)
-      for (const row of getAllRfiRows(snapshot)) for (const cellKey of RFI_CELL_KEYS) {
-        const oldRow = priorRows.find((item) => item.id === row.id)
+      const priorRows = new Map(getAllRfiRows(prior).map(row => [row.id, row]))
+      const currentRows = getAllRfiRows(snapshot)
+      for (const row of currentRows) for (const cellKey of RFI_CELL_KEYS) {
+        const oldRow = priorRows.get(row.id)
         const oldText = extractRfiCellPlainText(oldRow?.cells?.[cellKey])
         const text = extractRfiCellPlainText(row.cells[cellKey])
         if (oldText === text) continue
         await settleRfiRemarkLearningEvents({ projectId, rfiRowId: row.id, cellKey, nextText: text })
-        const eventId = await stageRfiRemarkLearningEvent({ projectId, rfiRowId: row.id, cellKey, revision: baseRevisionRef.current + 1, text })
+        if (!learn) continue
+        const eventId = await stageRfiRemarkLearningEvent({ projectId, rfiRowId: row.id, cellKey, revision: baseRevisionRef.current + (alreadySaved ? 0 : 1), text })
         if (eventId) learningEvents.push(eventId)
       }
-      const currentRows = getAllRfiRows(snapshot)
-      for (const oldRow of priorRows) if (!currentRows.some((row) => row.id === oldRow.id)) for (const cellKey of RFI_CELL_KEYS) {
+      const currentIds = new Set(currentRows.map(row => row.id))
+      for (const oldRow of priorRows.values()) if (!currentIds.has(oldRow.id)) for (const cellKey of RFI_CELL_KEYS) {
         await settleRfiRemarkLearningEvents({ projectId, rfiRowId: oldRow.id, cellKey, nextText: '' })
       }
-      const result = await commitRfiDocument({ projectId, expectedRevision: baseRevisionRef.current, document: snapshot, newBlobs, removedImageIds })
+      const result = alreadySaved ? { document: persistedDocumentRef.current } : await commitRfiDocument({ projectId, expectedRevision: baseRevisionRef.current, document: snapshot, newBlobs, removedImageIds })
       if (result.conflict) {
         conflictRef.current = true
         throw new Error('This RFI document changed in another tab. Reload or reconcile before saving again.')
       }
       baseRevisionRef.current = result.document.revision
       persistedDocumentRef.current = result.document
+      if (learn) learningBaselineRef.current = result.document
       persistedSequenceRef.current = Math.max(persistedSequenceRef.current, sequence)
       for (const blob of newBlobs) pendingBlobsRef.current.delete(blob.id)
       for (const id of removedImageIds) removedImagesRef.current.delete(id)
@@ -110,7 +118,7 @@ export function useRfiDocument(projectId) {
     setDocument(next); setStatus('Saving'); setError('')
     clearTimeout(timerRef.current)
     if (immediate) void persist().catch(() => {})
-    else timerRef.current = setTimeout(() => { void persist().catch(() => {}) }, DEBOUNCE_MS)
+    else timerRef.current = setTimeout(() => { void persist(false).catch(() => {}) }, DEBOUNCE_MS)
   }, [persist])
 
   const flush = useCallback(async (skipDuplication = false) => {
@@ -119,7 +127,7 @@ export function useRfiDocument(projectId) {
     if (conflictRef.current) throw new Error('Resolve the RFI conflict before continuing.')
     if (!skipDuplication && duplicationRef.current) await duplicationRef.current
     await pendingOperationsRef.current.waitForIdle()
-    if (persistedSequenceRef.current === sequenceRef.current && !pendingBlobsRef.current.size && !removedImagesRef.current.size) return documentRef.current
+    if (learningBaselineRef.current === persistedDocumentRef.current && persistedSequenceRef.current === sequenceRef.current && !pendingBlobsRef.current.size && !removedImagesRef.current.size) return documentRef.current
     await persist()
     return documentRef.current
   }, [persist])
@@ -154,6 +162,7 @@ export function useRfiDocument(projectId) {
     const loaded = await loadRfiDocument(projectId)
     documentRef.current = loaded; baseRevisionRef.current = loaded.revision; conflictRef.current = false
     persistedDocumentRef.current = loaded
+    learningBaselineRef.current = loaded
     sequenceRef.current = 0; persistedSequenceRef.current = 0
     pendingBlobsRef.current.clear(); removedImagesRef.current.clear()
     setDocument(loaded); setStatus('Saved'); setError('')
@@ -174,6 +183,7 @@ export function useRfiDocument(projectId) {
       }
       baseRevisionRef.current = result.document.revision
       persistedDocumentRef.current = result.document
+      learningBaselineRef.current = result.document
       if (sequence !== sequenceRef.current) {
         try { documentRef.current = mergeDuplicatedRfiRow(current, documentRef.current, result.document, sheetId) }
         catch (reason) { conflictRef.current = true; setStatus('Conflict'); setError(reason.message); throw reason }

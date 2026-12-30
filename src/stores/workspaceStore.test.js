@@ -10,6 +10,29 @@ import { HISTORY_ENTRY_LIMIT } from '../domain/constants.js'
 import { buildResourceScenarioPreview } from '../domain/resourceScenarios.js'
 import { getProjectResourceKey } from '../domain/projectResources.js'
 
+test('resource clipboard follows worksheet changes but cannot cross project sessions', async () => {
+  const state = useWorkspaceStore.getState
+  state().clear()
+  await database.delete(); await database.open()
+  try {
+    const { project } = await createProjectWithFirstSheet('Clipboard source')
+    const second = createSheetRecord(project.id, 'Second', 1)
+    await database.sheets.add(second)
+    const other = await createProjectWithFirstSheet('Other project')
+    await state().load(project.id)
+    const clipboard = { projectId: project.id, sheetId: state().activeSheetId, sourceCode: 'A', rows: [createBlankRow()] }
+    state().setResourceClipboard(clipboard)
+    await state().activateSheet(second.id)
+    await state().load(project.id, true)
+    assert.equal(state().resourceClipboard, clipboard)
+    await state().load(other.project.id)
+    assert.equal(state().resourceClipboard, null)
+    assert.equal(state().setResourceClipboard(clipboard), false)
+    await state().load(project.id)
+    assert.equal(state().resourceClipboard, null)
+  } finally { state().clear(); await database.delete() }
+})
+
 test('cached project load returns the same shape and preserves legacy baseline state', async () => {
   useWorkspaceStore.getState().clear()
   await database.delete()
@@ -58,7 +81,7 @@ test('opening a released cached project force-loads its transitioned editable st
   }
 })
 
-test('filter view changes do not enter data history and Undo preserves the active filter', async () => {
+test('automatic sheet view maintenance stays outside user history', async () => {
   useWorkspaceStore.getState().clear()
   await database.delete()
   await database.open()
@@ -90,6 +113,72 @@ test('filter view changes do not enter data history and Undo preserves the activ
     database.close()
     await database.delete()
   }
+})
+
+test('Cost Load filters, edits and clear all undo and redo in order, including an empty result', async () => {
+  const state = useWorkspaceStore.getState
+  state().clear()
+  await database.delete(); await database.open()
+  try {
+    const { project } = await createProjectWithFirstSheet('View history')
+    await state().load(project.id)
+    const id = state().sheets[0].id
+    const sheet = () => state().sheets[0].data
+    const original = sheet().filters
+    const topsoil = { ...createBlankRow(), resource: 'Topsoil', unit: 'kg', rate: 2.8 }
+    state().mutateSheet(id, draft => { draft.rows = [topsoil, { ...createBlankRow(), resource: 'Glass', unit: 'm²' }] })
+    const kg = { ...original, unit: { ...original.unit, selected: ['kg'] } }
+    const both = { ...kg, resource: { ...original.resource, selected: ['Topsoil'] } }
+    const edit = value => state().mutateSheet(id, draft => { draft.rows[0].rate = value })
+    const apply = filters => state().changeCostView(id, { filters })
+    apply(kg); edit(25); apply(both); edit(35); apply(original)
+    const check = (filters, rate) => {
+      assert.deepEqual(sheet().filters, filters)
+      assert.equal(sheet().rows[0].rate, rate)
+      assert.deepEqual(state().costViews[id].ids, filters === original ? null : [topsoil.id])
+    }
+    const steps = [[original, 2.8], [kg, 2.8], [kg, 25], [both, 25], [both, 35], [original, 35]]
+    for (const step of steps.slice(0, -1).reverse()) { state().undoSheet(id); check(...step) }
+    for (const step of steps.slice(1)) { state().redoSheet(id); check(...step) }
+    state().undoSheet(id)
+    assert.equal(apply(both), false)
+    assert.equal(state().redoSheet(id), 'applied')
+    state().undoSheet(id)
+    apply({ ...both, resource: { ...original.resource, selected: ['Glass'] } })
+    assert.deepEqual(state().costViews[id].ids, [])
+    assert.equal(state().redoSheet(id), 'not-applicable')
+    state().undoSheet(id); check(both, 35)
+    await saveCoordinator.flushProject(project.id)
+    assert.deepEqual((await database.sheets.get(id)).data.filters, both)
+  } finally { state().clear(); await database.delete() }
+})
+
+test('category and sort actions are worksheet-local and respect grouped edit boundaries and history limits', async () => {
+  const state = useWorkspaceStore.getState
+  state().clear()
+  await database.delete(); await database.open()
+  try {
+    const { project } = await createProjectWithFirstSheet('View and grouped history')
+    await database.sheets.add(createSheetRecord(project.id, 'Second', 1))
+    await state().load(project.id)
+    const [a,b] = state().sheets.map(sheet => sheet.id)
+    state().applySheetGroup(state().sheets.map(sheet => ({ sheetId: sheet.id, data: { ...sheet.data, rows: [{ ...createBlankRow(), rate: 10 }] } })))
+    const view = change => state().changeCostView(a, change)
+    view({ categoryId: 'none' }); view({ categorySort: 'asc' }); view({ sort: { col: 1, direction: 'desc' } })
+    assert.equal(state().costViews[b], undefined)
+    assert.equal(state().undoSheet(b), 'blocked')
+    state().undoSheet(a); assert.equal(state().sheets[0].data.sort, null)
+    state().undoSheet(a); assert.equal(state().costViews[a].categorySort, null)
+    state().undoSheet(a); assert.equal(state().costViews[a].categoryId, 'all')
+    assert.equal(state().undoSheet(b), 'applied')
+    assert.ok(state().sheets.every(sheet => !sheet.data.rows.length))
+    view({ categoryId: 'none' })
+    assert.equal(state().redoSheet(b), 'not-applicable')
+    for (let i = 0; i < HISTORY_ENTRY_LIMIT + 3; i++) view({ categorySort: i % 2 ? 'asc' : 'desc' })
+    for (let i = 0; i < HISTORY_ENTRY_LIMIT; i++) assert.equal(state().undoSheet(a), 'applied')
+    assert.equal(state().undoSheet(a), 'not-applicable')
+    await saveCoordinator.flushProject(project.id)
+  } finally { state().clear(); await database.delete() }
 })
 
 test('grouped undo finds an earlier disjoint group and changes every member together', async () => {
@@ -354,6 +443,46 @@ test('scenario rate application atomically updates worksheet and unassigned rows
     await useWorkspaceStore.getState().load(project.id, true)
     assert.equal(useWorkspaceStore.getState().project.unassignedItems[0].rows[0].rate, 120)
     assert.equal(useWorkspaceStore.getState().sheets[0].data.rows[0].rate, 120)
+  } finally {
+    useWorkspaceStore.getState().clear()
+    database.close()
+    await database.delete()
+  }
+})
+
+test('resource fill batch applies different rates across sheets and unassigned rows, rejecting stale snapshots', async () => {
+  useWorkspaceStore.getState().clear()
+  await database.delete()
+  await database.open()
+  try {
+    const { project, sheets } = await createProjectWithFirstSheet('Filled resource rates')
+    const second = createSheetRecord(project.id, 'Second', 1)
+    const row = (id, resource, rate) => ({ ...createBlankRow(), id, resource, unit: 'pcs', cqbi: 1, cr: 1, boqQty: 2, rate })
+    await database.sheets.put({ ...sheets[0], data: { ...sheets[0].data, rows: [row('first-bolt', 'Bolt', 1), row('first-nut', 'Nut', 2)] } })
+    await database.sheets.add({ ...second, data: { ...second.data, rows: [row('second-bolt', 'Bolt', 1)] } })
+    await database.projects.put({ ...project, unassignedItems: [{ id: 'unassigned-item', boqCode: 'U-1', description: '', remark: '', attachmentCode: '', attachmentSheetId: null, rows: [{ ...row('unassigned-nut', 'Nut', 2), boqCode: 'U-1' }] }] })
+    await useWorkspaceStore.getState().load(project.id, true)
+    const snapshot = () => {
+      const state = useWorkspaceStore.getState()
+      return buildResourceScenarioPreview(state.sheets, {}, state.project.unassignedItems).expectedRows
+    }
+    const changes = [
+      { key: getProjectResourceKey('Bolt', 'pcs'), rate: 40, expression: '20*2' },
+      { key: getProjectResourceKey('Nut', 'pcs'), rate: 60, expression: null },
+    ]
+    const stale = snapshot()
+    useWorkspaceStore.getState().mutateSheet(sheets[0].id, (draft) => { draft.rows[0].rate = 3 })
+    await assert.rejects(useWorkspaceStore.getState().applyResourceScenario(project.id, changes, stale), /changed/)
+    assert.equal(useWorkspaceStore.getState().project.unassignedItems[0].rows[0].rate, 2)
+    const result = await useWorkspaceStore.getState().applyResourceScenario(project.id, changes, snapshot())
+    assert.equal(result.resourceCount, 2)
+    assert.equal(result.rowCount, 4)
+    assert.equal(useWorkspaceStore.getState().project.unassignedItems[0].rows[0].rate, 60)
+    await useWorkspaceStore.getState().load(project.id, true)
+    const rows = useWorkspaceStore.getState().sheets.flatMap((sheet) => sheet.data.rows)
+    assert.deepEqual(rows.filter((item) => item.resource === 'Bolt').map((item) => [item.rate, item.expressions?.rate]), [[40, '20*2'], [40, '20*2']])
+    assert.equal(rows.find((item) => item.resource === 'Nut').rate, 60)
+    assert.equal(useWorkspaceStore.getState().project.unassignedItems[0].rows[0].rate, 60)
   } finally {
     useWorkspaceStore.getState().clear()
     database.close()

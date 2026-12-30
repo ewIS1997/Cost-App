@@ -1,4 +1,5 @@
 import { REMARK_LIMIT } from '../../domain/constants.js'
+import { writingPreferences } from '../../domain/writingPreferences.js'
 import { normalizeReportRemark } from '../../domain/reportRemarks.js'
 import { discardRemarkLearningEvent, finishRemarkLearningEvent, renewRemarkLearningEventLease, settleTargetRemarkLearningEvents, stageRemarkLearningEvent } from '../../database/repositories.js'
 
@@ -31,6 +32,11 @@ async function runSave({ projectId, sheetId, boqCode, sourceItemId, previousText
   if (text.length > REMARK_LIMIT) throw new Error(`Remark must be ${REMARK_LIMIT} characters or fewer.`)
   if (text === previous) return { changed: false, saved: false, learned: false }
   if (validateTarget?.() === false) throw new Error('The Reports Remark item is no longer available. Refresh the report and try again.')
+  if (!writingPreferences().learning) {
+    mutateSheet()
+    await flushProject(projectId)
+    return { changed: true, saved: true, learned: false }
+  }
   // Resolve any earlier pending event for this target before a different text
   // replaces it, so a persisted earlier remark still learns exactly once.
   await settleTargetRemarkLearningEvents({ sheetId, boqCode, sourceItemId, nextText: text })
@@ -55,6 +61,7 @@ async function runSave({ projectId, sheetId, boqCode, sourceItemId, previousText
   }
   try {
     const { applied } = await finishRemarkLearningEvent(eventId)
+    if (applied && typeof window !== 'undefined') window.dispatchEvent(new Event('smart-writing-history-updated'))
     return { changed: true, saved: true, learned: applied }
   } catch (learningError) {
     // The remark is already persisted; keep the event for the next history load.

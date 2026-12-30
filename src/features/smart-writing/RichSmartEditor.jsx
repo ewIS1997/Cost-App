@@ -15,7 +15,9 @@ import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { Fragment } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { useSmartWriting } from './useSmartWriting.js'
-import { getSmartWritingState, resolveSmartWritingKey, insertSmartPhrase } from './smartWritingCore.js'
+import { writingOptions, resolveSmartWritingKey } from './smartWritingCore.js'
+import { WritingMenu } from './WritingMenu.jsx'
+import { rateSuggestion } from '../../domain/writingPreferences.js'
 import { RfiImageBlock, RfiTableBlock, RfiTableRow, RfiTableCell, RfiTextSize, cellBlocksToEditorDocument, editorDocumentToCellBlocks, sanitizePastedHtml, tablePasteFromClipboard } from '../rfi/rfiRichDocument.js'
 import { prepareImageAttachment } from '../../domain/imageAttachments.js'
 import { createId } from '../../domain/normalization.js'
@@ -24,7 +26,7 @@ import { getRfiImage } from '../../database/rfiRepository.js'
 import { copyWholeRfiCell, writeRfiCellClipboard } from '../rfi/rfiCellCopy.js'
 
 export function RichSmartEditor({ projectId, label, cell, disabled = false, onChange, onFlush, onPendingOperation, onEscape }) {
-  const { phrases, index, candidates } = useSmartWriting()
+  const { engine } = useSmartWriting()
   const callbacks = useMemo(() => ({}), [])
   const composingRef = useRef(false)
   const imageMenuRef = useRef(null)
@@ -54,10 +56,10 @@ export function RichSmartEditor({ projectId, label, cell, disabled = false, onCh
     if (parent.type.name !== 'paragraph') return null
     const text = parent.textContent
     const localOffset = state.selection.$from.parentOffset
-    const ghost = getSmartWritingState({ text, selectionStart: localOffset, selectionEnd: localOffset, index, wordIndex: index, wordCandidates: candidates, learnedPhrases: phrases, maxLength: RFI_TEXT_MAX_BYTES_PER_CELL, suppressWhenFollowingText: false }).ghost
+    const ghost = writingOptions(engine, text, localOffset, { maxLength: RFI_TEXT_MAX_BYTES_PER_CELL, onlyWord: true }).ghost
     const key = ghost ? `${state.selection.from}:${ghost.prefix.toLocaleLowerCase()}` : ''
     return ghost && key !== suppressedGhostRef.current ? ghost : null
-  }, [index, candidates, phrases])
+  }, [engine])
 
   const GhostDecoration = useMemo(() => Extension.create({
     name: 'rfiGhostText',
@@ -91,14 +93,14 @@ export function RichSmartEditor({ projectId, label, cell, disabled = false, onCh
     RfiImageBlock.configure({ projectId, resolveImage: (id) => callbacks.resolveImage?.(id), onImageRemoved: (id) => callbacks.onImageRemoved?.(id) }), GhostDecoration,
   ], [projectId, GhostDecoration, callbacks])
 
-  const updateSuggestions = useCallback((instance) => {
+  const updateSuggestions = useCallback((instance, manual = false) => {
     if (instance.isDestroyed || composing || !instance.state.selection.empty) { setSuggestions([]); setActiveSuggestion(-1); return }
     const { $from } = instance.state.selection
     if ($from.parent.type.name !== 'paragraph') { setSuggestions([]); setActiveSuggestion(-1); return }
     const text = $from.parent.textContent, offset = $from.parentOffset
-    const state = getSmartWritingState({ text, selectionStart: offset, selectionEnd: offset, index, wordIndex: index, wordCandidates: candidates, learnedPhrases: phrases, maxLength: RFI_TEXT_MAX_BYTES_PER_CELL, suppressWhenFollowingText: false })
-    setSuggestions(state.phrases); setActiveSuggestion(-1)
-  }, [composing, index, candidates, phrases])
+    const state = writingOptions(engine, text, offset, { manual, maxLength: RFI_TEXT_MAX_BYTES_PER_CELL })
+    setSuggestions(state.options); setActiveSuggestion(-1)
+  }, [composing, engine])
 
   const editor = useEditor({
     extensions,
@@ -141,6 +143,8 @@ export function RichSmartEditor({ projectId, label, cell, disabled = false, onCh
         },
       },
       handleKeyDown: (view, event) => {
+        if (event.isComposing || view.composing) return false
+        if ((event.ctrlKey || event.metaKey) && event.key === ' ') { callbacks.showSuggestions(); return true }
         if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'c') {
           const withImage = imageCopyCell(view)
           if (withImage) {
@@ -156,33 +160,37 @@ export function RichSmartEditor({ projectId, label, cell, disabled = false, onCh
         }
         const currentSuggestions = callbacks.suggestions ?? []
         const currentSelection = callbacks.activeSuggestion ?? -1
-        // Phrase navigation is opt-in: normal arrow keys continue moving the
-        // caret until the user opens the list with Alt+ArrowDown.
-        if (event.altKey && event.key === 'ArrowDown' && currentSuggestions.length && currentSelection < 0) { event.preventDefault(); setActiveSuggestion(0); return true }
-        if (currentSelection >= 0 && event.key === 'ArrowDown' && currentSuggestions.length) { event.preventDefault(); setActiveSuggestion((value) => Math.min(currentSuggestions.length - 1, value + 1)); return true }
-        if (currentSelection >= 0 && event.key === 'ArrowUp' && currentSuggestions.length) { event.preventDefault(); setActiveSuggestion((value) => Math.max(0, value - 1)); return true }
+        if (!event.shiftKey && currentSuggestions.length && event.key === 'ArrowDown') { setActiveSuggestion(Math.min(currentSuggestions.length - 1, currentSelection + 1)); return true }
+        if (!event.shiftKey && currentSuggestions.length && event.key === 'ArrowUp') { setActiveSuggestion(currentSelection < 0 ? currentSuggestions.length - 1 : Math.max(0, currentSelection - 1)); return true }
         const ghost = callbacks.ghostForState(view.state)
         const phraseMenu = currentSuggestions.length > 0
-        const action = resolveSmartWritingKey(event, { ghost, phraseMenu, phraseSelection: currentSelection >= 0 })
+        const preview = ghost && view.dom.querySelector('.smart-writing-ghost')
+        const visibleGhost = preview && preview.textContent === ghost.suffix && preview.getClientRects().length && getComputedStyle(preview).visibility === 'visible'
+        const action = resolveSmartWritingKey(event, { ghost: currentSelection < 0 && visibleGhost, phraseMenu, phraseSelection: currentSelection >= 0 })
         if (action === 'save') { event.preventDefault(); void callbacks.flush?.(); return true }
         if (action === 'accept-ghost') {
           event.preventDefault()
+          rateSuggestion(ghost.value, true)
           view.dispatch(view.state.tr.insertText(ghost.suffix, view.state.selection.from))
           suppressedGhostRef.current = ''
           setSuggestions([]); setActiveSuggestion(-1)
           return true
         }
         if (action === 'accept-phrase') { event.preventDefault(); callbacks.selectPhrase(currentSelection); return true }
-        if (action === 'dismiss-ghost') { event.preventDefault(); suppressedGhostRef.current = `${view.state.selection.from}:${ghost.prefix.toLocaleLowerCase()}`; view.dispatch(view.state.tr.setMeta('addToHistory', false)); return true }
-        if (action === 'dismiss-phrase') { event.preventDefault(); setSuggestions([]); setActiveSuggestion(-1); return true }
-        if (event.key === 'Escape' && suggestions.length) { event.preventDefault(); setSuggestions([]); setActiveSuggestion(-1); return true }
+        if (event.key === 'Escape' && (ghost || phraseMenu)) {
+          rateSuggestion(currentSuggestions[Math.max(0, currentSelection)]?.value ?? ghost?.value, false)
+          if (ghost) suppressedGhostRef.current = `${view.state.selection.from}:${ghost.prefix.toLocaleLowerCase()}`
+          setSuggestions([]); setActiveSuggestion(-1)
+          view.dispatch(view.state.tr.setMeta('addToHistory', false))
+          return true
+        }
         if (event.key === 'Escape') { callbacks.onEscape?.(); return true }
-        if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && ghost) { event.preventDefault(); view.dispatch(view.state.tr.insertText(ghost.suffix, view.state.selection.from)); suppressedGhostRef.current = ''; return true }
         return false
       },
     },
     onUpdate: ({ editor: instance }) => { callbacks.emitChange(instance); callbacks.updateSuggestions(instance); setError('') },
     onSelectionUpdate: ({ editor: instance }) => callbacks.updateSuggestions(instance),
+    onBlur: () => { setSuggestions([]); setActiveSuggestion(-1) },
   }, [])
 
   useEffect(() => { editor?.setEditable(!disabled) }, [editor, disabled])
@@ -210,12 +218,13 @@ export function RichSmartEditor({ projectId, label, cell, disabled = false, onCh
     if (!editor || indexInMenu < 0) return
     const selection = editor.state.selection
     if (!selection.empty || selection.$from.parent.type.name !== 'paragraph') return
-    const parent = selection.$from.parent, offset = selection.$from.parentOffset
-    const range = getSmartWritingState({ text: parent.textContent, selectionStart: offset, selectionEnd: offset, wordIndex: index, wordCandidates: candidates, learnedPhrases: phrases, maxLength: RFI_TEXT_MAX_BYTES_PER_CELL }).phraseRange
-    const inserted = insertSmartPhrase(parent.textContent, offset, offset, suggestions[indexInMenu])
-    editor.chain().focus().insertContentAt({ from: selection.$from.start() + range.start, to: selection.$from.start() + range.end }, inserted.value.slice(range.start, range.start + suggestions[indexInMenu].length)).run()
+    const item = suggestions[indexInMenu]
+    if (!item) return
+    const base = selection.$from.start()
+    rateSuggestion(item.value, true)
+    editor.view.dispatch(editor.state.tr.insertText(item.value, base + item.start, base + item.end).scrollIntoView())
     setSuggestions([]); setActiveSuggestion(-1)
-  }, [editor, index, candidates, phrases, suggestions])
+  }, [editor, suggestions])
 
   const openImageMenu = useCallback((event, imageId, position) => {
     if (disabled) return
@@ -273,6 +282,7 @@ export function RichSmartEditor({ projectId, label, cell, disabled = false, onCh
       resolveImage,
       emitChange,
       updateSuggestions,
+      showSuggestions: () => updateSuggestions(editor, true),
       insertImage,
       selectPhrase,
       onEscape,
@@ -319,7 +329,7 @@ export function RichSmartEditor({ projectId, label, cell, disabled = false, onCh
         <button type="button" className="is-danger" role="menuitem" onClick={() => { removeSelectedImage(); setImageMenu(null) }}>Remove image</button>
       </div>
     </div>}
-    {suggestions.length > 0 && <ul id={phraseListId} className="rfi-phrase-list" role="listbox" aria-label="Phrase suggestions">{suggestions.map((phrase, itemIndex) => <li key={`${itemIndex}-${phrase}`} id={`${phraseListId}-option-${itemIndex}`} role="option" aria-selected={activeSuggestion === itemIndex}><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => selectPhrase(itemIndex)}>{phrase}</button></li>)}</ul>}
+    {suggestions.length > 0 && <WritingMenu id={phraseListId} items={suggestions} active={activeSuggestion} onPick={selectPhrase} anchor={() => !editor.isDestroyed && editor.view.coordsAtPos(editor.state.selection.from)} />}
     {error && <small role="alert" className="rfi-editor-error">{error}</small>}
   </div>
 }

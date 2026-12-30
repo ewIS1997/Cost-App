@@ -5,6 +5,7 @@ import { validatePricingFactor } from '../features/upload-boq/boqPricing.js'
 import { BOQ_COLUMN_FIELDS, normalizeBoqMapping } from '../features/upload-boq/boqWorkbookParse.js'
 import { isWorksheetRowPopulated } from '../domain/worksheetRowContent.js'
 import { assertCostDraft } from '../domain/costRevisions.js'
+import { availableBoqItemKeys } from '../domain/boqCategories.js'
 
 export function isSheetPristineForBoqImport(project, sheet) {
   return Boolean(project && sheet && !sheet.data.rows.some(isWorksheetRowPopulated)
@@ -165,7 +166,10 @@ export async function removeOriginalBoq({ projectId, sheetId, expectedWorkbookId
     await database.boqWorkbookBlobs.delete(metadata.workbookId); await database.boqSheetWorkbooks.delete(sheetId)
     const timestamp = new Date().toISOString()
     await database.sheets.put({ ...sheet, data: createBlankWorksheet(), updatedAt: timestamp })
-    await database.projects.put({ ...project, updatedAt: timestamp })
+    const remaining = sheets.map((item) => item.id === sheetId ? { ...item, data: { ...item.data, rows: [] } } : item)
+    const validKeys = availableBoqItemKeys(remaining, project.unassignedItems ?? [])
+    const boqCategoryAssignments = Object.fromEntries(Object.entries(project.boqCategoryAssignments ?? {}).filter(([key]) => validKeys.has(key)))
+    await database.projects.put({ ...project, boqCategoryAssignments, updatedAt: timestamp })
     return timestamp
   })
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('boq-attachments-updated', { detail: { sheetId } }))

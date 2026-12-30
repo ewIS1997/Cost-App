@@ -71,10 +71,10 @@ export function RevisionDetails({ revision, onDownload }) {
 
 function CostRows({ rows }) {
   const populated = rows.filter((row) => row.resource || row.boqCode || row.unit
-    || [row.cqbi, row.cr, row.rate, row.override, row.boqQty].some((value) => value !== null && value !== undefined))
+    || [row.cqbi, row.cr, row.rate, row.boqQty].some((value) => value !== null && value !== undefined))
   if (!populated.length) return <p>No resource rows.</p>
-  return <div className="summary-table-scroll"><table className="summary-table"><thead><tr><th scope="col">BOQ code</th><th scope="col">Resource</th><th scope="col">Unit</th><th scope="col">CQBI</th><th scope="col">CR</th><th scope="col">Rate</th><th scope="col">Override</th><th scope="col">Quantity</th><th scope="col">Total</th></tr></thead><tbody>{populated.map((row) => <tr key={row.id}>
-    <td>{row.boqCode || '—'}</td><td>{row.resource || '—'}</td><td>{row.unit || '—'}</td><td>{formatMoney(row.cqbi)}</td><td>{formatMoney(row.cr)}</td><td>{formatMoney(row.rate)}</td><td>{formatMoney(row.override)}</td><td>{formatMoney(row.boqQty)}</td><td>{formatMoney(getRowDerivedValues(row).totalCost)}</td>
+  return <div className="summary-table-scroll"><table className="summary-table"><thead><tr><th scope="col">BOQ code</th><th scope="col">Resource</th><th scope="col">Unit</th><th scope="col">CQBI</th><th scope="col">CR</th><th scope="col">Rate</th><th scope="col">Quantity</th><th scope="col">Total</th></tr></thead><tbody>{populated.map((row) => <tr key={row.id}>
+    <td>{row.boqCode || '—'}</td><td>{row.resource || '—'}</td><td>{row.unit || '—'}</td><td>{formatMoney(row.cqbi)}</td><td>{formatMoney(row.cr)}</td><td>{formatMoney(row.rate)}</td><td>{formatMoney(row.boqQty)}</td><td>{formatMoney(getRowDerivedValues(row).totalCost)}</td>
   </tr>)}</tbody></table></div>
 }
 

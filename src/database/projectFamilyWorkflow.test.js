@@ -126,6 +126,36 @@ test('version 12 workspace backup preserves deleted revision blobs through JSON 
   }
 })
 
+test('workspace backup restores revisions after a selected survivor was subsequently deleted', async () => {
+  await database.delete()
+  await database.open()
+  try {
+    const { project } = await createProjectWithFirstSheet('Successive deletions')
+    const rev1 = await createNextProjectRevision(project.id)
+    const rev2 = await createNextProjectRevision(rev1.project.id)
+    await selectProjectRevision(project.id, rev1.project.id)
+    await deleteProjectRevision(project.id, rev1.project.id)
+    await deleteProjectRevision(project.id, rev2.project.id)
+    const snapshot = await exportAllProjectsSnapshot()
+    const backup = JSON.parse(JSON.stringify({ backupType: 'boq-cost-load-all-projects', schemaVersion: 12,
+      exportedAt: new Date().toISOString(), ...snapshot }))
+    assert.deepEqual(validateAllProjectsBackup(backup), [])
+    await replaceAllProjects(backup)
+    assert.deepEqual((await listProjectRevisionFamily(project.id)).map((revision) => revision.id), [project.id])
+    assert.equal((await listDeletedProjectRevisions(project.id)).length, 2)
+    const restoredFirst = await restoreDeletedProjectRevision(project.id, rev1.project.id)
+    assert.equal(restoredFirst.selected, false)
+    assert.equal((await database.projectFamilies.get(project.id)).selectedRevisionId, project.id)
+    const restoredSecond = await restoreDeletedProjectRevision(project.id, rev2.project.id)
+    assert.equal(restoredSecond.selected, true)
+    assert.equal((await database.projectFamilies.get(project.id)).selectedRevisionId, rev2.project.id)
+    assert.deepEqual((await listProjectRevisionFamily(project.id)).map((revision) => revision.projectRevisionNumber), [0, 1, 2])
+    const damaged = structuredClone(backup)
+    damaged.deletedProjectRevisions.find((revision) => revision.revisionId === rev1.project.id).selectedSurvivorId = 'unknown-revision'
+    assert.match(validateAllProjectsBackup(damaged).join(' '), /invalid selected survivor/i)
+  } finally { await database.delete() }
+})
+
 test('invalid deleted attachment backup does not replace live projects or deleted history', async () => {
   await database.delete()
   await database.open()

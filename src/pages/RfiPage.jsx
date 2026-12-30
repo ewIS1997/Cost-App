@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Download, FileText, Keyboard, Plus, Printer, RefreshCw } from 'lucide-react'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
 import { notify } from '../stores/uiStore.js'
@@ -24,6 +24,30 @@ function RfiPageContent() {
   const [replySpace, setReplySpace] = useState('normal')
   const [printOrientation, setPrintOrientation] = useState('landscape')
   const [exporting, setExporting] = useState(false)
+  const previewTriggerRef = useRef(null)
+  const previewDialogRef = useRef(null)
+  useLayoutEffect(() => {
+    if (!preview) return undefined
+    const dialog = previewDialogRef.current
+    const trigger = previewTriggerRef.current
+    if (!dialog) return undefined
+    const focusable = () => [...dialog.querySelectorAll('button, select, input, [href], [tabindex]:not([tabindex="-1"])')]
+      .filter((item) => !item.disabled && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); setPreview(false); return }
+      if (event.key !== 'Tab') return
+      const items = focusable()
+      if (!items.length) { event.preventDefault(); return }
+      if (event.shiftKey && (globalThis.document.activeElement === items[0] || !dialog.contains(globalThis.document.activeElement))) { event.preventDefault(); items.at(-1).focus() }
+      else if (!event.shiftKey && (globalThis.document.activeElement === items.at(-1) || !dialog.contains(globalThis.document.activeElement))) { event.preventDefault(); items[0].focus() }
+    }
+    dialog.addEventListener('keydown', onKeyDown)
+    dialog.querySelector('button')?.focus()
+    return () => {
+      dialog.removeEventListener('keydown', onKeyDown)
+      if (trigger?.isConnected) trigger.focus()
+    }
+  }, [preview])
   const activeSheet = document?.sheets?.find((sheet) => sheet.id === activeSheetId) ?? document?.sheets?.[0]
   const disabled = status === 'Conflict' || status === 'Save failed' || duplicating || !document
   const activateCell = (nextCell) => {
@@ -157,7 +181,7 @@ function RfiPageContent() {
       <div className="rfi-page-actions">
         <div className="rfi-action-buttons">
           <button type="button" className="primary-button" onClick={() => addInquiry()} disabled={disabled || hasPendingOperations}><Plus size={17} aria-hidden="true" /> Add inquiry</button>
-          <button type="button" className="secondary-button" onClick={() => void openPreview()} disabled={status === 'Loading' || status === 'Conflict'}><Printer size={16} aria-hidden="true" /> Preview / Print</button>
+          <button ref={previewTriggerRef} type="button" className="secondary-button" onClick={() => void openPreview()} disabled={status === 'Loading' || status === 'Conflict'}><Printer size={16} aria-hidden="true" /> Preview / Print</button>
           <button type="button" className="secondary-button" onClick={() => void exportExcel()} disabled={status === 'Loading' || status === 'Conflict' || exporting || duplicating || !document}><Download size={16} aria-hidden="true" /> {exporting ? 'Exporting…' : 'Export to Excel'}</button>
         </div>
         <div className="rfi-action-meta">
@@ -174,7 +198,7 @@ function RfiPageContent() {
       <header className="rfi-register-toolbar"><div><h2>{activeSheet.name}</h2><p>Click a cell to edit. Press Ctrl+C with no text selected to copy the whole cell, or use its copy button. Drag images to reorder them.</p></div><span className="rfi-count-pill"><strong>{activeSheet.rows.length}</strong> {activeSheet.rows.length === 1 ? 'inquiry' : 'inquiries'}</span></header>
       <RfiTable key={activeSheet.id} projectId={project.id} document={activeSheet} activeCell={activeCell} setActiveCell={activateCell} onCellChange={changeCell} onFlush={flush} onPendingOperation={registerPendingOperation} onColumnWidthsChange={changeColumnWidths} onHeadersChange={changeHeaders} onAdd={addInquiry} onDuplicate={duplicate} onMove={move} onDelete={remove} onSerialChange={changeSerial} onSerialReset={resetSerial} disabled={disabled || hasPendingOperations} editingDisabled={duplicating || status === 'Conflict'} />
     </section>}
-    {preview && printDocument && <div className="rfi-preview-panel" role="dialog" aria-modal="true" aria-labelledby="rfi-preview-title"><header><div><h2 id="rfi-preview-title">Print preview · {activeSheet.name}</h2><span>Technical inquiry and client responses</span></div><button type="button" onClick={() => setPreview(false)}>Close</button></header><div className="rfi-print-settings"><label>Paper orientation<select value={printOrientation} onChange={(event) => { setPrintOrientation(event.target.value); setPrintState(null) }}><option value="landscape">A4 landscape</option><option value="portrait">A4 portrait</option></select></label><label>Response space<select value={replySpace} onChange={(event) => { setReplySpace(event.target.value); setPrintState(null) }}><option value="compact">Compact</option><option value="normal">Normal</option><option value="generous">Generous</option></select></label><button type="button" className="primary-button" disabled={!printReady} onClick={() => void print()}>Print / Save as PDF</button><span role="status">{printReady ? 'Preview ready' : sameRfiSnapshot(printState?.document, document) && printState?.layoutKey === printLayoutKey && printState?.error ? 'Print preview could not be prepared. See the message below.' : 'Loading images and fonts…'}</span></div><RfiPrintView project={project} document={printDocument} sheetId={activeSheet.id} sheetName={activeSheet.name} replySpace={replySpace} orientation={printOrientation} onReady={onPrintReady} /></div>}
+    {preview && printDocument && <div ref={previewDialogRef} className="rfi-preview-panel" role="dialog" aria-modal="true" aria-labelledby="rfi-preview-title"><header><div><h2 id="rfi-preview-title">Print preview · {activeSheet.name}</h2><span>Technical inquiry and client responses</span></div><button type="button" onClick={() => setPreview(false)}>Close</button></header><div className="rfi-print-settings"><label>Paper orientation<select value={printOrientation} onChange={(event) => { setPrintOrientation(event.target.value); setPrintState(null) }}><option value="landscape">A4 landscape</option><option value="portrait">A4 portrait</option></select></label><label>Response space<select value={replySpace} onChange={(event) => { setReplySpace(event.target.value); setPrintState(null) }}><option value="compact">Compact</option><option value="normal">Normal</option><option value="generous">Generous</option></select></label><button type="button" className="primary-button" disabled={!printReady} onClick={() => void print()}>Print / Save as PDF</button><span role="status">{printReady ? 'Preview ready' : sameRfiSnapshot(printState?.document, document) && printState?.layoutKey === printLayoutKey && printState?.error ? 'Print preview could not be prepared. See the message below.' : 'Loading images and fonts…'}</span></div><RfiPrintView project={project} document={printDocument} sheetId={activeSheet.id} sheetName={activeSheet.name} replySpace={replySpace} orientation={printOrientation} onReady={onPrintReady} /></div>}
   </div>
 }
 

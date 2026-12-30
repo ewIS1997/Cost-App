@@ -1,11 +1,11 @@
 import { normalizeBoqCode } from '../../domain/normalization.js'
 
 /** Read CQBI from each BQ item's first worksheet resource row without modifying rows. */
-export function firstCqbiByBoqCode(rows = []) {
+export function firstCqbiByBoqCode(rows = [], itemKey) {
   const firstValues = new Map()
 
   for (const row of rows) {
-    const code = normalizeBoqCode(row?.boqCode)
+    const code = itemKey ? itemKey(row) : normalizeBoqCode(row?.boqCode)
     if (!code || firstValues.has(code)) continue
     firstValues.set(code, typeof row.cqbi === 'number' && Number.isFinite(row.cqbi) ? row.cqbi : null)
   }
