@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { countMissingProjectInputs } from '../domain/projectSummary.js'
-import { Boxes, Image, MessageSquareText, ListPlus, Plus, FileUp, FileSearch, FileDown, ListFilter, Tags, Trash2, RefreshCw, Rows3,
+import { Boxes, Image, MessageSquareText, ListPlus, Plus, FileUp, FileSearch, FileDown, Columns3, TableProperties, ListFilter, Tags, Trash2, RefreshCw, Rows3,
   Group, ListCollapse, ListTree, ScanLine, ChevronsDownUp, ChevronsUpDown, ListTodo, Clipboard, X } from 'lucide-react'
 import { ExpandingToolButton } from '../components/ExpandingToolButton.jsx'
 import { ConfirmDialog } from '../components/Modal.jsx'
 import { CostGrid } from '../features/cost-grid/CostGrid.jsx'
 import { ExcelExchangeControls } from '../features/import-export/ExcelExchangeControls.jsx'
+import { exportHorizontalCost } from '../features/import-export/horizontalCostExport.js'
+import { CompactEstimateDialog, prepareCompactPreview } from '../features/import-export/CompactEstimateDialog.jsx'
 import { SheetTabs } from '../features/workbook/SheetTabs.jsx'
 import { useWorkspaceStore } from '../stores/workspaceStore.js'
 import { formatNumber, getRowDerivedValues } from '../domain/calculations.js'
@@ -48,6 +50,8 @@ export function CostLoadPage() {
   const boqMenuRef = useRef(null)
   const categoryViewButtonRef = useRef(null)
   const [excelStatus, setExcelStatus] = useState({ linked: false, importing: false })
+  const [exportingHorizontal, setExportingHorizontal] = useState(false)
+  const [compactPreview, setCompactPreview] = useState(null)
   const [selectionSummary, setSelectionSummary] = useState(null)
   const [categoriesOpen, setCategoriesOpen] = useState(false)
   const [categoryViewOpen, setCategoryViewOpen] = useState(false)
@@ -71,6 +75,15 @@ export function CostLoadPage() {
   const costReadOnly = project?.costRevisionState === 'released'
   const seedPhrases = useMemo(() => sheets.flatMap((item) => [...Object.values(item.data.reportRemarks ?? {}), ...Object.values(item.data.reportItemText ?? {}).map((text) => text.remark)].flatMap(extractRemarkPhrases)), [sheets])
   const sheet = sheets.find((item) => item.id === activeSheetId)
+  async function downloadHorizontalCost(compact) {
+    setExportingHorizontal(true)
+    try {
+      if (compact) setCompactPreview(await prepareCompactPreview(project, sheets))
+      else await exportHorizontalCost(project, sheets)
+    }
+    catch (error) { notify(error.message, 'error') }
+    finally { setExportingHorizontal(false) }
+  }
   useEffect(() => {
     if (!sheet || costReadOnly) return
     const retiredFilterActive = RETIRED_COLUMN_KEYS.some((key) => { const f = sheet.data.filters?.[key]; return f && (f.search || f.condition || f.selected !== null) })
@@ -297,6 +310,8 @@ export function CostLoadPage() {
       </div>
       <div className="cost-toolbar-group" role="group" aria-label="Excel">
         <ExcelExchangeControls iconOnly actionsRef={excelActions} importStatusId="cost-load-excel-status" onStatusChange={setExcelStatus} projectName={project.name} sheet={sheet} readOnly={costReadOnly} />
+        <ExpandingToolButton label="Export Horizontal Estimate" title="Export all BOQ items with editable consumption, resource rates and pricing factors" disabled={exportingHorizontal || excelStatus.importing} onClick={() => downloadHorizontalCost(false)}><Columns3 aria-hidden="true" /></ExpandingToolButton>
+        <ExpandingToolButton label="Export Compact Horizontal Estimate" title="Review categories and export unit costs and selling prices" disabled={exportingHorizontal || excelStatus.importing} onClick={() => downloadHorizontalCost(true)}><TableProperties aria-hidden="true" /></ExpandingToolButton>
         {excelStatus.linked && <small id="cost-load-excel-status" className="cost-toolbar-status" title="Excel import unavailable for workbook-backed BOQs." role="status" aria-live="polite">Excel import unavailable for workbook-backed BOQs.</small>}
       </div>
       <div className="cost-toolbar-group cost-toolbar-boq-group" role="group" aria-label="Original BOQ">
@@ -361,7 +376,8 @@ export function CostLoadPage() {
         <span className="workbook-status-metric status-total"><small>Total estimate</small><strong>{formatNumber(total,{decimals:preferences?.costDecimals,useGrouping:preferences?.useGrouping}) || '—'}{preferences?.currencyLabel?` ${preferences.currencyLabel}`:''}</strong></span>
       </footer>
     </div>
-     {pricedExportOpen && <BoqPricedExportDialog projectId={project.id} sheetId={sheet.id} onClose={() => setPricedExportOpen(false)} />}
+      {compactPreview?.project.id === project.id && <CompactEstimateDialog preview={compactPreview} onClose={() => setCompactPreview(null)} />}
+      {pricedExportOpen && <BoqPricedExportDialog projectId={project.id} sheetId={sheet.id} onClose={() => setPricedExportOpen(false)} />}
       {groupsOpen && showBoqHeaders && <AnchoredPanel anchor={groupsButton.current} initialFocusRef={firstGroupAction} onClose={() => setGroupsOpen(false)} label="BOQ Groups" className="boq-category-view-menu boq-groups-menu">
         {groupCommands.map(([command, label, Icon], i) => <button key={command} type="button" ref={i === 0 ? firstGroupAction : undefined} onClick={() => {
           gridActions.current?.applyGroupCommand(command)
